@@ -1,10 +1,13 @@
 """Talks to the AI. Gemini (which also hosts Gemma) is the first provider; Demo is a
 small script that behaves like one, so everything can be tried without a key.
 
-A provider needs one method: send(system, tools, messages) -> (blocks, reason).
+A provider needs one method: send(system, tools, messages, on_text) -> (blocks, reason).
+It may call on_text(piece) with the answer's text as it arrives, and on_text(None) if that
+answer broke off and a new one is coming. The blocks always hold the whole answer.
 Blocks are {"type": "text", "text"} and {"type": "tool_use", "id", "name", "input"}.
 Tool results come back as {"type": "tool_result", "tool_use_id", "content"}.
 """
+import http.client
 import json
 import re
 import time
@@ -54,27 +57,39 @@ class Gemini:
                 return sort_models(found)
 
     # ---- chat ---------------------------------------------------------
-    def send(self, system, tools, messages):
+    def send(self, system, tools, messages, on_text=None):
         body = {"systemInstruction": {"parts": [{"text": system}]}, "contents": self._contents(messages),
                 "tools": [{"functionDeclarations": [
                     {"name": t["name"], "description": t["description"],
                      **({"parameters": _schema(t["input_schema"])} if t["input_schema"]["properties"] else {})}
                     for t in tools]}]}
-        path = f"/models/{urllib.parse.quote(self.model, safe='')}:generateContent"
+        path = f"/models/{urllib.parse.quote(self.model, safe='')}:streamGenerateContent?alt=sse"
+        shown = False
+
+        def show(text):
+            nonlocal shown
+            if on_text:
+                shown = True
+                on_text(text)
+
+        def read(response):
+            nonlocal shown
+            if shown:  # an earlier try broke off after showing something
+                shown = False
+                on_text(None)
+            return _read_stream(response, show)
+
         for _ in range(3):
-            reply = self._request(path, body)
-            candidate = (reply.get("candidates") or [{}])[0]
-            reason = candidate.get("finishReason", "")
-            content = candidate.get("content") or {}
+            content, reason, blocked = self._request(path, body, read)
             blocks = self._blocks(content)
-            if reply.get("promptFeedback", {}).get("blockReason") or reason in ("SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII"):
+            if blocked or reason in ("SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII"):
                 return [], "refusal"
             if reason == "MAX_TOKENS":
                 # A tool call could be cut in half, so never use it.
                 raise ProviderError("The AI's answer was too long. Try asking for a smaller step.")
-            if blocks and reason in ("STOP", ""):
+            if blocks and reason == "STOP":
                 return [{"type": "gemini", "content": content}] + blocks, reason
-            # An empty answer or a garbled tool call. Smaller models do this now and then, so ask again.
+            # An empty or unfinished answer, or a garbled tool call. Smaller models do this now and then, so ask again.
         raise ProviderError(f"The AI gave an answer I couldn't use ({reason or 'empty'}). "
                             "Try again, or type model to pick a stronger one.")
 
@@ -118,7 +133,7 @@ class Gemini:
         return contents
 
     # ---- http ---------------------------------------------------------
-    def _request(self, path, body=None, attempts=4):
+    def _request(self, path, body=None, read=json.load, attempts=4):
         # Checked here because http.client would otherwise fail with a confusing error.
         if not self.key.isascii() or not self.key.isprintable() or " " in self.key:
             raise ProviderError("That doesn't look like an API key.", bad_key=True)
@@ -128,7 +143,7 @@ class Gemini:
             last = attempt == attempts - 1
             try:
                 with urllib.request.urlopen(request, timeout=300) as response:
-                    return json.load(response)
+                    return read(response)
             except urllib.error.HTTPError as e:
                 message, delay = _explain(e)
                 if e.code == 401 or (e.code in (400, 403) and "api key" in message.lower()):
@@ -138,10 +153,48 @@ class Gemini:
                 if e.code not in (429, 500, 502, 503, 504) or last or (delay or 0) > 60:
                     raise ProviderError(f"Google said: {message} (error {e.code})") from None
                 time.sleep(delay if delay is not None else 2 ** attempt)
-            except (urllib.error.URLError, OSError, ValueError) as e:
+            except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError) as e:
                 if last:
                     raise ProviderError(f"Couldn't reach Google ({getattr(e, 'reason', e)}).") from None
                 time.sleep(2 ** attempt)
+
+
+def _events(response):
+    """The JSON messages in a server-sent event stream."""
+    data = []
+    for line in response:
+        line = line.decode().rstrip("\r\n")
+        if line.startswith("data:"):
+            data.append(line[5:])
+        elif not line and data:
+            yield json.loads("\n".join(data))
+            data = []
+    if data:
+        yield json.loads("\n".join(data))
+
+
+def _read_stream(response, show):
+    """Joins a streamed answer. Returns (content, finish reason, whether the request was blocked)."""
+    parts, reason, blocked = [], "", False
+    for event in _events(response):
+        if "error" in event:
+            raise ValueError(event["error"].get("message", "unknown error"))
+        blocked = blocked or bool(event.get("promptFeedback", {}).get("blockReason"))
+        candidate = (event.get("candidates") or [{}])[0]
+        reason = candidate.get("finishReason") or reason
+        for part in (candidate.get("content") or {}).get("parts") or []:
+            if part.get("text") and not part.get("thought"):
+                show(part["text"])
+            # Join plain text only. A part with anything else, such as a signature, must stay as it came.
+            if parts and _is_plain(part) and _is_plain(parts[-1]) and part.get("thought") == parts[-1].get("thought"):
+                parts[-1] = {**parts[-1], "text": parts[-1]["text"] + part["text"]}
+            elif part != {"text": ""}:
+                parts.append(part)
+    return {"role": "model", "parts": parts}, reason, blocked
+
+
+def _is_plain(part):
+    return "text" in part and part.keys() <= {"text", "thought"}
 
 
 def _explain(error):
@@ -190,7 +243,7 @@ class Demo:
         self.script = None
         self.count = 0
 
-    def send(self, system, tools, messages):
+    def send(self, system, tools, messages, on_text=None):
         last = messages[-1]["content"]
         try:
             if not any(b["type"] == "tool_result" for b in last):

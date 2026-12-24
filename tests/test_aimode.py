@@ -1,5 +1,7 @@
 """Run with: python3 -m unittest discover tests"""
+import contextlib
 import http.server
+import io
 import json
 import os
 import shutil
@@ -16,7 +18,7 @@ from aimode_app import installer, provider, setup, state  # noqa: E402
 from aimode_app.agent import Agent, run  # noqa: E402
 from aimode_app.installer import PlanError, make_plan, make_request, nix_config, repart_files  # noqa: E402
 from aimode_app.policy import Level, classify  # noqa: E402
-from aimode_app.ui import Cancelled, clean  # noqa: E402
+from aimode_app.ui import Cancelled, ShellUI, clean  # noqa: E402
 
 BASE = {"disk": "nvme0n1", "mode": "free_space", "username": "zen", "timezone": "Asia/Colombo"}
 
@@ -42,13 +44,14 @@ class FakeUI:
         return (a, options[a][0]) if isinstance(a, int) else (None, a)
     def paint(self, t, *_): return t
     def _show(self, t="", *_): self.seen.append(str(t))
-    say = title = status = ok = warn = error = thinking = _show
+    say = title = status = ok = warn = error = thinking = stream = _show
+    def stream_end(self): self.seen.append("<end>")
 
 
 class ScriptedAI:
     name = "test"
     def __init__(self, *replies): self.replies, self.requests = list(replies), []
-    def send(self, system, tools, messages):
+    def send(self, system, tools, messages, on_text=None):
         self.requests.append(json.loads(json.dumps(messages)))
         r = self.replies.pop(0)
         if isinstance(r, Exception):
@@ -305,7 +308,11 @@ class GeminiTest(Isolated):
                 code, data = replies.pop(0)
                 self.send_response(code)
                 self.end_headers()
-                self.wfile.write(json.dumps(data).encode())
+                if "alt=sse" in self.path and code == 200:
+                    for event in data if isinstance(data, list) else [data]:
+                        self.wfile.write(b"data: " + json.dumps(event).encode() + b"\r\n\r\n")
+                else:
+                    self.wfile.write(json.dumps(data).encode())
             do_GET = do_POST = answer
             def log_message(self, *a): pass
         s = http.server.HTTPServer(("127.0.0.1", 0), H)
@@ -321,7 +328,7 @@ class GeminiTest(Isolated):
         ui = FakeUI()
         self.agent(client, ui).ask("hello")
         path, headers, body = seen[1]
-        self.assertEqual(path, f"/models/{GEMMA}:generateContent")
+        self.assertEqual(path, f"/models/{GEMMA}:streamGenerateContent?alt=sse")
         self.assertEqual(headers["x-goog-api-key"], "k")
         self.assertEqual([c["role"] for c in body["contents"]], ["user", "model", "user"])
         self.assertEqual(body["contents"][1]["parts"], first)  # sent back unchanged, signature included
@@ -334,6 +341,46 @@ class GeminiTest(Isolated):
         self.assertNotIn("additionalProperties", json.dumps(body))
         install = next(t for t in body["tools"][0]["functionDeclarations"] if t["name"] == "install_os")
         self.assertIn("packages", install["parameters"]["properties"])
+
+    def test_answer_is_shown_in_pieces_and_joined(self):
+        def piece(*parts, reason=None):
+            return {"candidates": [{"content": {"parts": list(parts)}, **({"finishReason": reason} if reason else {})}]}
+        signed = {"text": "", "thoughtSignature": "SIG"}
+        client, seen = self.serve((200, [piece({"text": "hm", "thought": True}), piece({"text": "Hel"}), piece({"text": "lo"}),
+                                         piece(signed, reason="STOP")]), reply({"text": "ok"}))
+        ui = FakeUI()
+        a = self.agent(client, ui)
+        a.ask("one")
+        self.assertEqual([s for s in ui.seen if s not in ("True", "False")], ["Hel", "lo", "<end>"])  # and not repeated
+        a.ask("two")
+        self.assertEqual(seen[1][2]["contents"][1]["parts"], [{"text": "hm", "thought": True}, {"text": "Hello"}, signed])
+
+    def test_broken_stream_is_asked_again_and_never_run(self):
+        half = {"candidates": [{"content": {"parts": [{"text": "I will"}, call("run_commands", {"summary": "s", "commands": ["uname"]})]}}]}
+        for broken in ([half], [half, {"error": {"code": 503, "message": "overloaded"}}]):
+            client, _ = self.serve((200, broken), reply({"text": "fine"}))
+            ui = FakeUI()
+            a = self.agent(client, ui)
+            a.ask("go")
+            self.assertEqual(self.results(a), [])
+            shown = [s for s in ui.seen if s not in ("True", "False")]
+            self.assertEqual((shown[0], shown[1], shown[3:]), ("I will", "<end>", ["fine", "<end>"]))
+            self.assertIn("asking again", shown[2])
+
+    def test_stream_looks_like_say(self):
+        text = ("Here is a fairly long sentence that has to wrap somewhere near the edge.\r\n\n- a list item that is also "
+                "long enough to need a second line on screen\n  12. nested one\nbad \x1b[2Jcode  two spaces")
+        ui = ShellUI()
+        with mock.patch.object(ShellUI, "width", staticmethod(lambda: 40)):
+            with contextlib.redirect_stdout(io.StringIO()) as want:
+                ui.say("\n" + text)
+            for size in (1, 3, 7, 500):
+                with contextlib.redirect_stdout(io.StringIO()) as got:
+                    for i in range(0, len(text), size):
+                        ui.stream(text[i:i + size])
+                    ui.stream("\n\n")
+                    ui.stream_end()
+                self.assertEqual(got.getvalue(), want.getvalue(), size)
 
     def test_stopping_midway_keeps_history_valid(self):
         q = call("ask_user", {"question": "q", "options": [{"label": "a", "detail": ""}]})

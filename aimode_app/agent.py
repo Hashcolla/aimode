@@ -123,16 +123,11 @@ class Agent:
                         f"I've taken {steps} steps on this. Keep going?"):
                     raise Cancelled
                 steps += 1
-                self.ui.thinking(True)
-                try:
-                    content, reason = self.client.send(
-                        SYSTEM.format(mode=REAL if self.real else SIMULATED), TOOLS, self.messages)
-                finally:
-                    self.ui.thinking(False)
+                content, reason, shown = self._send()
                 if content:
                     self.messages.append({"role": "assistant", "content": content})
                 for block in content:
-                    if block["type"] == "text" and block["text"].strip():
+                    if block["type"] == "text" and block["text"].strip() and not shown:
                         self.ui.say("\n" + block["text"].strip())
                 if reason == "refusal":
                     self.ui.warn("The AI declined this request. Try rephrasing it, or type clear to start over.")
@@ -150,6 +145,34 @@ class Agent:
             self.ui.warn("Stopped.")
         finally:
             self._repair()
+
+    def _send(self):
+        """One request, showing the answer as it arrives. Also returns whether its text was shown."""
+        shown = False
+
+        def on_text(piece):
+            nonlocal shown
+            if piece is None:
+                self.ui.stream_end()
+                self.ui.status("That answer broke off, so I'm asking again.")
+                self.ui.thinking(True)
+                shown = False
+                return
+            if not shown:
+                self.ui.thinking(False)
+                shown = True
+            self.ui.stream(piece)
+
+        self.ui.thinking(True)
+        try:
+            content, reason = self.client.send(
+                SYSTEM.format(mode=REAL if self.real else SIMULATED), TOOLS, self.messages, on_text)
+        finally:
+            if shown:
+                self.ui.stream_end()
+            else:
+                self.ui.thinking(False)
+        return content, reason, shown
 
     def _repair(self):
         """Every tool call needs a result, or the next request would be rejected."""

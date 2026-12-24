@@ -26,6 +26,7 @@ class ShellUI:
 
     def __init__(self):
         self.color = sys.stdout.isatty() and "NO_COLOR" not in os.environ
+        self._start_stream()
 
     def paint(self, text, *styles):
         if not self.color:
@@ -48,6 +49,48 @@ class ShellUI:
             wrapped = textwrap.fill(line, width, subsequent_indent=" " * len(indent),
                                     break_long_words=False, break_on_hyphens=False)
             print(self.paint(wrapped, style) if style else wrapped)
+
+    def _start_stream(self):
+        self._tail = ""         # a word that may not be complete yet
+        self._space = "\n"      # spaces and line breaks not printed yet
+        self._column = 0
+        self._indent = None     # for wrapped lines, known once a line's first real word arrives
+        self._streaming = False
+
+    def stream(self, text):
+        """Show part of an answer right away, wrapped like say(). Whole words only, so that
+        wrapping and escape codes are handled correctly even when a piece ends mid-word."""
+        *words, self._tail = re.split(r"(?<=[ \t\n])", self._tail + text)
+        for word in words:
+            self._stream_word(word)
+        sys.stdout.flush()
+
+    def stream_end(self):
+        self._stream_word(self._tail)
+        if self._streaming:
+            print(flush=True)
+        self._start_stream()
+
+    def _stream_word(self, text):
+        text = clean(text)
+        word = text.rstrip(" \t\n")
+        if word:
+            if not self._streaming:
+                self._space, self._streaming = "\n", True  # one empty line above, however the answer starts
+            before = self._space
+            if "\n" in before:
+                self._column, self._indent = 0, None
+                sys.stdout.write("\n" * before.count("\n"))
+                before = before.rpartition("\n")[2]
+            if self._indent is None and not (self._column == 0 and re.fullmatch(r"[-*•]|\d+[.)]", word)):
+                self._indent = self._column + len(before)
+            if self._indent is not None and self._column > self._indent and self._column + len(before) + len(word) > self.width():
+                sys.stdout.write("\n")
+                before, self._column = " " * self._indent, 0
+            sys.stdout.write(before + word)
+            self._column += len(before) + len(word)
+            self._space = ""
+        self._space += text[len(word):].expandtabs(4)
 
     def title(self, text):
         print("\n" + self.paint(clean(text), "bold", "cyan"))
