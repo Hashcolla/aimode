@@ -1,3 +1,7 @@
 aimode-output/
 __pycache__/
 .env
+result
+result-*
+*.iso
+*.qcow2

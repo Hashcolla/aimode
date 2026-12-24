@@ -1,19 +1,54 @@
 # aimode
 
-Control a Linux computer by asking. This is step 1: the shell version, with a simulated installer.
+Control a Linux computer by asking. There are two ways to use it:
 
-You need Linux (or WSL2) and Python 3.9 or newer. There is nothing to install.
+- **AI OS**, a bootable NixOS system with aimode built in. Changes and installs are real.
+- **A git clone** on any Linux (or WSL2) with Python 3.9 or newer. This is for trying things out: it starts in practice
+  mode, and installing is simulated.
 
-## Run it
+## AI OS
+
+### Get the image
+
+Every change on GitHub builds two images. Open the newest run under [Actions](https://github.com/Hashcolla/aimode/actions),
+scroll to **Artifacts** (you need to be signed in to GitHub) and unzip the one you need:
+
+- `aios-arm`: virtual machines on Apple Silicon Macs (M1 and newer), and ARM computers with UEFI
+- `aios-intel`: ordinary PCs, and Intel Macs' virtual machines
+
+Or build it yourself on Linux with [Nix](https://nixos.org/download): `nix build .#iso`. The image ends up in `result/iso/`.
+
+### Start it
+
+In a virtual machine, attach the `.iso` as a CD, give the machine at least 4 GB of memory and an empty disk of 30 GB or more, and
+use UEFI. On a real PC, write the image to a USB stick and turn off Secure Boot. It starts to a shell. Then:
+
+1. Type `aimode`. It asks for your keyboard, Wi-Fi (if there is no cable) and API key.
+2. Say `install` when you want it on the disk, or type `step by step` for a form that works without the AI.
+3. Restart, remove the USB or CD, sign in and type `aimode`. Your Wi-Fi and API key are already there.
+
+To paste your API key from another computer, use SSH: run `passwd` to set a password, find the address with `ip -br a`, connect
+with `ssh nixos@ADDRESS` and run `aimode` there.
+
+### What the installer does
+
+- It can erase a whole disk, or use only the free space next to Windows. Windows' partitions are left as they are, but **back up
+  first**: this is new and has only been tested in virtual machines.
+- It needs UEFI and internet. It refuses to install next to another Linux.
+- `aimode_app/realdisk.py` holds the fixed steps. The AI fills in a request, and you confirm the final plan. To erase a disk you
+  have to type its name.
+- The new system's settings are in `/etc/nixos/configuration.nix`, and aimode itself is in `/etc/nixos/aimode`.
+
+## Run it from a clone
 
     cd aimode
     ./aimode --demo     # offline, scripted AI, pretend Wi-Fi, no API key
     ./aimode            # real AI, practice mode (changes are shown, not run)
-    ./aimode --real     # commands you approve really run
+    ./aimode --real     # commands you approve really run (installing stays simulated)
 
 Get the newest version later with `git pull`.
 
-Try `--real` in a virtual machine first. Installing the OS is simulated in every mode.
+Try `--real` in a virtual machine first. On AI OS, changes are real by default and `aimode --practice` turns practice mode on.
 
 ## API key
 
@@ -25,7 +60,7 @@ The AI runs on the Gemini API. Get a key at https://aistudio.google.com/apikey. 
 
 `.env` is ignored by git. Never commit your key.
 
-### NixOS
+### NixOS without AI OS
 
 Python and git aren't there by default. Add this to `/etc/nixos/configuration.nix`, then run `sudo nixos-rebuild switch`:
 
@@ -83,8 +118,8 @@ API key and your conversation are not written to it, but read it before you shar
 | API key check and AI | Real. Scripted in `--demo` |
 | Permission checks | Real |
 | Commands that only read | Really run |
-| Commands that change things | Only run with `--real`, after your yes |
-| Disks and installing | Simulated. The planned files are saved in `aimode-output/` |
+| Commands that change things | Run on AI OS or with `--real`, after your yes |
+| Disks and installing | Real on the AI OS live USB. Simulated everywhere else, with the planned files saved in `aimode-output/` |
 
 ## Permission levels
 
@@ -107,9 +142,12 @@ root helper.
     aimode_app/agent.py       the AI loop, its instructions and tools
     aimode_app/policy.py      permission levels
     aimode_app/installer.py   install plan, partition files, NixOS config, form
+    aimode_app/realdisk.py    finds real disks and installs on them
+    aimode_app/system.py      tells whether this is AI OS, live or installed
     aimode_app/provider.py    Gemini client and demo AI
     aimode_app/ui.py          shell interface (a graphical one can replace this class)
     aimode_app/state.py       settings and activity log
+    nix/                      the NixOS module, the live image and the package
 
 Settings are in `~/.config/aimode/`, and the logs are in `~/.local/state/aimode/`.
 

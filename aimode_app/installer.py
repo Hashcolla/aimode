@@ -1,14 +1,15 @@
 """Turns an install request into a fixed plan and config files.
 
 Both the prompt install and the step-by-step form end here. The AI fills in a
-request; this code checks it, works out the partitions, asks for the final yes
-and (in the real version) would run the steps. The AI never writes the disk
-commands itself.
+request; this code checks it, works out the partitions and asks for the final
+yes. The AI never writes the disk commands itself.
 
-In this prototype the disks are made up and nothing is ever written to one.
+On the live USB, realdisk.py finds the disks and runs the steps. Everywhere else
+the disks are made up and the install is a simulation.
 """
 import re
 import time
+import uuid
 import zoneinfo
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -28,6 +29,7 @@ class Partition:
     size_gb: float
     type: str          # systemd-repart type name, or "windows" / "other"
     note: str
+    id: str = ""       # its unique ID on a real disk
 
 
 @dataclass
@@ -37,6 +39,7 @@ class Disk:
     size_gb: int
     partitions: list = field(default_factory=list)
     largest_free_gb: int = 0
+    table: str = ""    # "gpt", "dos" (the old kind) or "" when unknown
 
     @property
     def systems(self):
@@ -48,7 +51,7 @@ class Disk:
             "name": self.name, "model": self.model, "size_gb": self.size_gb,
             "largest_free_space_gb": self.largest_free_gb,
             "existing_systems": self.systems,
-            "partitions": [vars(p) for p in self.partitions],
+            "partitions": [{k: v for k, v in vars(p).items() if k != "id"} for p in self.partitions],
         }
 
 
@@ -137,12 +140,19 @@ class Plan:
     disk: Disk
     new: list                     # [(repart type, format, size_gb, plain name)]
     keeps_esp: bool
+    ids: list                     # a new unique ID for each new partition
+    release: str = "26.11"        # the NixOS release being installed
+
+    @property
+    def esp_id(self):
+        """The existing startup partition that we share with the other system."""
+        return next((p.id for p in self.disk.partitions if p.type == "esp"), "") or "EXISTING-ESP-ID"
 
     def rows(self):
         return [f"{name:<14} {size} GB" for _, _, size, name in self.new]
 
 
-def make_plan(request, disks):
+def make_plan(request, disks, release="26.11"):
     disk = next((d for d in disks if d.name == request.disk.removeprefix("/dev/")), None)
     if disk is None:
         raise PlanError(f"No disk called {request.disk}. Available: {', '.join(d.name for d in disks)}.")
@@ -150,6 +160,9 @@ def make_plan(request, disks):
     if request.mode == "whole_disk":
         space, keeps_esp = disk.size_gb - 1, False
     else:
+        if disk.table == "dos":
+            raise PlanError(f"{disk.name} uses the old MBR partition style, so the installer can only use it by erasing "
+                            "the whole disk. Ask the user first.")
         space = disk.largest_free_gb
         keeps_esp = any(p.type == "esp" for p in disk.partitions)
         # systemd-repart pairs a new definition with an existing partition of the
@@ -175,7 +188,7 @@ def make_plan(request, disks):
     if request.swap_gb:
         new.append(("swap", "swap", request.swap_gb, "Swap"))
     new.append(("root", "btrfs", root, "System"))
-    return Plan(request, disk, new, keeps_esp)
+    return Plan(request, disk, new, keeps_esp, [str(uuid.uuid4()) for _ in new], release)
 
 
 def summary(plan):
@@ -201,29 +214,30 @@ def repart_files(plan):
     files = {}
     for i, (kind, fmt, size, _) in enumerate(plan.new, 1):
         files[f"repart.d/{i}0-{kind}.conf"] = (
-            f"[Partition]\nType={kind}\nLabel=aios-{kind}\nFormat={fmt}\n"
+            f"[Partition]\nType={kind}\nLabel=aios-{kind}\nUUID={plan.ids[i - 1]}\nFormat={fmt}\n"
             f"SizeMinBytes={size}G\nSizeMaxBytes={size}G\n")
     return files
 
 
 def nix_config(plan):
     r = plan.request
-    mount = '  fileSystems."{}" = {{ device = "/dev/disk/by-partlabel/{}"; fsType = "{}"; }};'
+    ids = {kind: partition for (kind, *_), partition in zip(plan.new, plan.ids)}
+    mount = '  fileSystems."{}" = {{ device = "/dev/disk/by-partuuid/{}"; fsType = "{}"; options = [ "{}" ]; }};'
     out = ["# Written by aimode. Rebuild with: sudo nixos-rebuild switch",
            "{ config, pkgs, ... }:", "{",
-           "  imports = [ ./hardware-configuration.nix ];", "",
+           "  imports = [ ./hardware-configuration.nix ./aimode/nix/module.nix ];", "",
+           "  programs.aimode.enable = true;", "",
            "  boot.loader.systemd-boot.enable = true;",
            "  boot.loader.efi.canTouchEfiVariables = true;"]
     if plan.keeps_esp:
         out += ["  # Windows' small startup partition stays as it is. Our files go in /boot.",
                 '  boot.loader.efi.efiSysMountPoint = "/efi";',
                 '  boot.loader.systemd-boot.xbootldrMountPoint = "/boot";',
-                '  # The real installer fills in the ID of the existing startup partition.',
-                '  fileSystems."/efi" = { device = "/dev/disk/by-partuuid/EXISTING-ESP-ID"; fsType = "vfat"; };']
-    out += [mount.format("/boot", f"aios-{plan.new[0][0]}", "vfat"),
-            mount.format("/", "aios-root", "btrfs")]
+                mount.format("/efi", plan.esp_id, "vfat", "umask=0077")]
+    out += [mount.format("/boot", ids[plan.new[0][0]], "vfat", "umask=0077"),
+            mount.format("/", ids["root"], "btrfs", "compress=zstd")]
     if r.swap_gb:
-        out.append('  swapDevices = [ { device = "/dev/disk/by-partlabel/aios-swap"; } ];')
+        out.append(f'  swapDevices = [ {{ device = "/dev/disk/by-partuuid/{ids["swap"]}"; }} ];')
     out += ["", f'  networking.hostName = "{r.hostname}";', "  networking.networkmanager.enable = true;",
             f'  time.timeZone = "{r.timezone}";', f'  i18n.defaultLocale = "{r.locale}";',
             f'  console.keyMap = "{r.keyboard}";', ""]
@@ -245,26 +259,34 @@ def nix_config(plan):
     packages = r.packages + (["kitty"] if r.desktop == "hyprland" and "kitty" not in r.packages else [])
     if packages:
         out.append(f"  environment.systemPackages = with pkgs; [ {' '.join(packages)} ];")
-    out += ["  # Must match the NixOS release on the installer USB.", '  system.stateVersion = "26.05";', "}", ""]
+    out += ["", "  # The release this was first installed with. Don't change it when upgrading.",
+            f'  system.stateVersion = "{plan.release}";', "}", ""]
     return "\n".join(out)
 
 
-# ---- confirm and (pretend to) run -------------------------------------
-def confirm_and_install(plan, ui, out_dir, pause=0.4):
-    """Returns (installed, folder or None). The user must agree here, in code."""
+# ---- confirm and run --------------------------------------------------
+def confirm_and_install(plan, ui, out_dir, pause=0.4, system=None):
+    """Returns (installed, folder or None). The user must agree here, in code.
+    Without a system the install is a simulation."""
+    from . import realdisk
+    if system:
+        realdisk.check(plan, system)
     r = plan.request
     ui.title("Final check")
     ui.say(summary(plan))
     print()
     if r.mode == "whole_disk" and plan.disk.partitions:
-        ui.warn(f"Everything on {plan.disk.name} would be erased. This could not be undone.")
+        ui.warn(f"Everything on {plan.disk.name} {'will' if system else 'would'} be erased. This {'can' if system else 'could'} not be undone.")
         agreed = ui.confirm_word("", plan.disk.name)
     else:
         agreed = ui.confirm("Install with this plan?")
     if not agreed:
         return False, None
 
-    ui.say("Choose a password. This is a simulation, so don't use a real one. It isn't saved.", "dim")
+    if system:
+        ui.say("Choose a password for the new system. The AI doesn't see it.", "dim")
+    else:
+        ui.say("Choose a password. This is a simulation, so don't use a real one. It isn't saved.", "dim")
     while True:
         first = ui.secret(f"Password for {r.username}")
         if first and first == ui.secret("Same password again"):
@@ -277,6 +299,11 @@ def confirm_and_install(plan, ui, out_dir, pause=0.4):
         path = folder / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding="utf-8")
+    if system:
+        hashed = realdisk.hash_password(first)
+        ui.title("Installing")
+        realdisk.install(plan, hashed, ui, folder.resolve(), system)
+        return True, folder
     ui.title("Installing (simulated, no disk is touched)")
     for step in ("Previewed the partition changes", "Created and formatted partitions", "Copied the system",
                  "Set up startup files", f"Created user {r.username}", "Checked that the system can start"):
@@ -285,7 +312,7 @@ def confirm_and_install(plan, ui, out_dir, pause=0.4):
     return True, folder
 
 
-def form(ui, disks, keyboard):
+def form(ui, disks, keyboard, release="26.11"):
     """The manual, step-by-step install. Works without the AI."""
     ui.title("Step-by-step install")
     ui.say("Press Enter to accept a suggestion. Ctrl+C cancels.", "dim")
@@ -336,7 +363,7 @@ def form(ui, disks, keyboard):
         ("None", "Text only. You can add one later by asking."), ("Hyprland", "Fast, keyboard-driven tiling windows."),
         ("GNOME", "Simple and polished."), ("KDE", "Familiar if you come from Windows.")], allow_text=False)
     data["desktop"] = label.lower()
-    return make_plan(make_request(data), disks)
+    return make_plan(make_request(data), disks, release)
 
 
 def local_timezone():

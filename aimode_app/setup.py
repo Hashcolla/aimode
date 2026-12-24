@@ -58,8 +58,9 @@ def keyboard(ui, config):
         label = ui.text("Layout", "us")
     config["keyboard"] = label
     # Only a text console on the installer uses loadkeys. A desktop has its own setting.
-    if os.environ.get("TERM") == "linux" and os.geteuid() == 0 and shutil.which("loadkeys"):
-        if subprocess.run(["loadkeys", label], capture_output=True).returncode:
+    if os.environ.get("TERM") == "linux" and shutil.which("loadkeys"):
+        root = [] if os.geteuid() == 0 else ["sudo", "-n"]
+        if subprocess.run([*root, "loadkeys", label], capture_output=True).returncode:
             ui.warn(f"Couldn't load the layout '{label}', so the current one stays active.")
 
 

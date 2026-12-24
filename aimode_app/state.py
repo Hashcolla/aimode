@@ -23,6 +23,10 @@ def debug_path():
     return _base("XDG_STATE_HOME", ".local/state") / "debug.log"
 
 
+def output_path():
+    return _base("XDG_STATE_HOME", ".local/state") / "installs"
+
+
 MAX_DEBUG = 1_000_000
 KEY_NAMES = ("GEMINI_API_KEY", "GOOGLE_API_KEY")
 ENV_FILE = Path(__file__).resolve().parent.parent / ".env"

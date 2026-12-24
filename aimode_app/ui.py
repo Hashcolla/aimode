@@ -133,6 +133,12 @@ class ShellUI:
             if stop.wait(1):
                 return
 
+    def progress(self, text):
+        """One line that replaces itself, for long steps. Empty text removes it."""
+        if sys.stdout.isatty():
+            line = textwrap.shorten(clean(text), self.width() - 4, placeholder="...") if text else ""
+            print("\r\x1b[K" + (self.paint(f"  {line}", "dim") if line else ""), end="", flush=True)
+
     def ok(self, text):
         self._mark("✓", "green", text)
 

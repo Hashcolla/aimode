@@ -5,7 +5,7 @@ happens. The AI cannot change the answer. Rules:
   - only commands on a short read-only list run without asking
   - anything we don't recognise needs a yes
   - risky commands each need their own yes
-  - commands that would write to a disk are refused in this prototype
+  - commands that would write to a disk are refused; only the installer may do that
 
 Pattern matching on shell commands is a speed bump, not a sandbox. Someone who
 approves a misleading command can still be hurt by it.
@@ -46,7 +46,7 @@ _SHELL_SYNTAX = re.compile(r"[;&|<>`$(){}\[\]*?!\n\\]")
 _BLOCKED = [
     (r"\b(mkfs(\.\w+)?|mkswap|wipefs|blkdiscard|fdisk|sfdisk|cfdisk|gdisk|sgdisk|parted|"
      r"cryptsetup|pvcreate|vgcreate|lvcreate|systemd-repart|disko(-install)?|nixos-install)\b",
-     "changes disks; installs are only simulated in this version"),
+     "changes disks, which only the installer may do"),
     (r"\bdd\b[^\n]*\bof=\s*['\"]?/dev/(?!null\b)", "writes directly to a device"),
     (r"(>|\btee\b[^\n|;]*)\s*['\"]?/dev/(sd|nvme|vd|hd|mmcblk|mapper|disk)", "writes directly to a disk"),
     (r"\.config/aimode|aimode_app|\.local/state/aimode", "touches aimode's own key, rules or log"),
