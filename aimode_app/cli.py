@@ -36,7 +36,8 @@ def welcome(ui, client, real, ours=None):
         ui.say(f"What you type, and what commands print, is sent to {client.name}. With a free key, Google may use it to "
                "improve its products and people there may read it, so keep private files out of it.")
     else:
-        ui.warn("The AI is off. Type setup to turn it on, or step by step to install.")
+        ui.warn("The AI is off. Type setup to turn it on" + (
+            "." if ours and not ours.live else ", or step by step to install."))
     if ours and ours.live:
         ui.say("You're trying this from the USB, so changes disappear when you restart.")
     elif ours:

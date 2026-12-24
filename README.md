@@ -32,8 +32,10 @@ with `ssh nixos@ADDRESS` and run `aimode` there.
 
 ### What the installer does
 
-- It can erase a whole disk, or use only the free space next to Windows. Windows' partitions are left as they are, but **back up
-  first**: this is new and has only been tested in virtual machines.
+- It can erase a whole disk, or use only the free space next to Windows. Windows' own partition isn't touched. Its small
+  startup partition gets our boot menu next to Windows' files. **Back up first**: this is new and has only been tested in
+  virtual machines.
+- If an install into free space fails, it removes the partitions it added, so you can try again.
 - It needs UEFI and internet. It refuses to install next to another Linux.
 - `aimode_app/realdisk.py` holds the fixed steps. The AI fills in a request, and you confirm the final plan. To erase a disk you
   have to type its name.
