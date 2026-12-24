@@ -20,6 +20,7 @@ MIB = 1024 ** 2
 SECTOR = 512            # lsblk always reports START in these
 MIN_DISK_GB = 8         # hides card readers and tiny USB sticks
 MOUNT = "/mnt"
+CHANNEL = "/nix/var/nix/profiles/per-user/root/channels/nixos"
 
 _ESP = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b"
 _XBOOTLDR = "bc13c2ff-59e6-4262-a352-b275fd6f7172"
@@ -195,7 +196,7 @@ def install(plan, password_hash, ui, files_dir, system):
     run(*repart, "--dry-run=yes", device)
     ui.ok("Checked the partition changes")
 
-    mounted = False
+    mounted = done = False
     try:
         run(*repart, "--dry-run=no", device, note="Creating partitions")
         run("udevadm", "settle")
@@ -219,14 +220,37 @@ def install(plan, password_hash, ui, files_dir, system):
         ui.ok("Wrote the system settings")
 
         ui.say("Now downloading and copying the system. This usually takes a few minutes, or longer with a desktop.", "dim")
-        run("nixos-install", "--root", MOUNT, "--no-root-passwd", note="Installing")
+        # Build with the NixOS version on the USB, without looking up newer ones online.
+        run("nixos-install", "--root", MOUNT, "--no-root-passwd", "-I", f"nixpkgs={CHANNEL}", note="Installing")
         ui.ok("Installed the system and its startup files")
         _bring_settings(run, r.username)
         ui.ok(f"Created user {r.username} and copied your Wi-Fi and AI settings")
         run("sync")
+        done = True
     finally:
         if mounted:
             _unmount(run, ids.get("swap"))
+        if not done and r.mode == "free_space":
+            _remove_new_partitions(run, device, plan.ids)
+
+
+def _remove_new_partitions(run, device, ids):
+    """After a failed install next to another system: give the free space back, so that a second try can use it.
+    Only partitions with the random IDs from this plan are removed."""
+    try:
+        out = subprocess.run(["lsblk", "--json", "--output", "PARTN,PARTUUID", device], capture_output=True, text=True).stdout
+        numbers = [p["partn"] for p in _flat(json.loads(out)["blockdevices"]) if p["partuuid"] in ids]
+        if numbers:
+            run("sfdisk", "--delete", device, *numbers)
+            run("udevadm", "settle")
+    except (InstallError, OSError, ValueError, KeyError) as e:
+        state.debug(f"couldn't remove the new partitions: {e}")
+
+
+def _flat(devices):
+    for d in devices:
+        yield d
+        yield from _flat(d.get("children", []))
 
 
 def _bring_settings(run, username):

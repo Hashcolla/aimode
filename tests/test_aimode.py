@@ -396,6 +396,18 @@ class RealDiskTest(Isolated):
         self.assertIn(mock.call("umount", "-R", "/mnt"), runner.return_value.call_args_list)
         self.assertNotIn("pw", json.dumps(a.messages))
 
+    def test_a_failed_install_gives_the_free_space_back(self):
+        disks = self.disks(lsblk(parts=WINDOWS))
+        plan = make_plan(make_request({**BASE, "disk": "sda"}), disks)
+        found = {"blockdevices": [{"partn": None, "partuuid": None, "children": [
+            {"partn": 2, "partuuid": "id-2"}, {"partn": 4, "partuuid": plan.ids[0]}, {"partn": 5, "partuuid": plan.ids[1]}]}]}
+        with mock.patch.object(realdisk, "list_disks", return_value=disks), mock.patch.object(realdisk, "Runner") as runner, \
+                mock.patch("subprocess.run", return_value=mock.Mock(stdout=json.dumps(found))):
+            runner.return_value.side_effect = [None, None, None, realdisk.InstallError("mount failed")] + [None] * 9
+            with self.assertRaises(realdisk.InstallError):
+                realdisk.install(plan, "$y$x", FakeUI(), self.dir, self.live())
+        self.assertIn(mock.call("sfdisk", "--delete", "/dev/sda", 4, 5), runner.return_value.call_args_list)
+
     def test_only_the_live_system_can_install(self):
         a = Agent(ScriptedAI([("install_os", {**BASE, "disk": "sda"}), ("install_form", {})], "ok"), FakeUI(), [], {}, True,
                   self.dir, system.System(True, False, "/src", "26.11"))
