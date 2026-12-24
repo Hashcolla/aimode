@@ -390,6 +390,7 @@ class GeminiTest(Isolated):
         self.assertTrue(any("busy" in s for s in ui.seen))
         log = state.debug_path().read_text()
         self.assertIn("ERROR 503", log)
+        self.assertIn("text came in 1 piece(s)", log)
         self.assertIn("high demand", log)
         for private in ("sekret", "PRIVATE", "MYQUESTION"):
             self.assertNotIn(private, log)

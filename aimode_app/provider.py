@@ -69,10 +69,11 @@ class Gemini:
                      **({"parameters": _schema(t["input_schema"])} if t["input_schema"]["properties"] else {})}
                     for t in tools]}]}
         path = f"/models/{urllib.parse.quote(self.model, safe='')}:streamGenerateContent?alt=sse"
-        shown = False
+        shown, arrivals = False, []
 
         def show(text):
             nonlocal shown
+            arrivals.append(time.monotonic())
             if on_text:
                 shown = True
                 on_text(text)
@@ -82,7 +83,13 @@ class Gemini:
             if shown:  # an earlier try broke off after showing something
                 shown = False
                 on_text(None)
-            return _read_stream(response, show)
+            arrivals.clear()
+            start = time.monotonic()
+            result = _read_stream(response, show)
+            if arrivals:
+                state.debug(f"text came in {len(arrivals)} piece(s): first {arrivals[0] - start:.2f}s, "
+                            f"last {arrivals[-1] - start:.2f}s after the answer began")
+            return result
 
         for _ in range(3):
             content, reason, blocked = self._request(path, body, read)

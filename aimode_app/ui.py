@@ -64,8 +64,14 @@ class ShellUI:
         """Show part of an answer right away, wrapped like say(). Whole words only, so that
         wrapping and escape codes are handled correctly even when a piece ends mid-word."""
         *words, self._tail = re.split(r"(?<=[ \t\n])", self._tail + text)
+        # Fast models send whole sentences at once. Spread a big piece out so it can be read as it
+        # appears, but never spend more than about half a second on one piece.
+        pause = min(0.02, 0.5 / len(words)) if words and sys.stdout.isatty() else 0
         for word in words:
             self._stream_word(word)
+            if pause:
+                sys.stdout.flush()
+                time.sleep(pause)
         sys.stdout.flush()
 
     def stream_end(self):
