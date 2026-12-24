@@ -2,6 +2,7 @@
 import json
 import os
 import platform
+import re
 import subprocess
 import tempfile
 from pathlib import Path
@@ -50,7 +51,8 @@ INSTALLING THIS OS
 - If they only say "install" with no details, use ask_user to offer: describe it in a sentence, or step by step \
 (install_form). If they want to describe it, say what they can mention: where to install, user name, language, time \
 zone, desktop, apps. Give one example.
-- Otherwise take what they said, call get_system_info, fill sensible defaults and ask only for what's missing.
+- Otherwise take what they said, call get_system_info, fill sensible defaults and ask only for what's missing. \
+Never make up the user name: ask for it, because they need it to sign in.
 - If another system is on the disk, never choose whole_disk unless the user clearly asked to erase it.
 - Before install_os, offer to decide the partition sizes for them unless they already gave sizes or said to decide.
 - Then call install_os. It shows the final plan and asks for the final yes, so don't repeat the plan.
@@ -67,8 +69,8 @@ LIVE = (REAL + " This is the live USB: nothing is installed yet, and everything 
         "add programs with \"nix profile add nixpkgs#NAME\" instead of editing configuration.nix, and say that they "
         "disappear on restart.")
 FAKE_INSTALL = "In this version the disks are made up and the install is a simulation. Say so when you report the result."
-REAL_INSTALL = ("The disks are real, and install_os really changes them. After it worked, tell the user to restart, remove the "
-                "USB (or eject the ISO in a virtual machine), sign in with their user name and type aimode.")
+REAL_INSTALL = ("The disks are real, and install_os really changes them. When it worked, our own code tells the user how to "
+                "start the new system, so only confirm it briefly.")
 INSTALLED = "This system is already installed. Installing it on another disk only works from the live USB."
 
 
@@ -109,7 +111,7 @@ TOOLS = [
          "packages": {"type": "array", "items": _STR, "description": "nixpkgs names, such as nodejs or firefox."},
          "docker": _BOOL,
          "allow_unfree": {**_BOOL, "description": "Needed for closed-source apps such as claude-code or vscode."},
-         "boot_gb": _INT, "swap_gb": _INT, "root_gb": {**_INT, "description": "0 means all remaining space."}},
+         "boot_gb": _INT, "swap_gb": {**_INT, "description": "Leave out to pick a size that fits the disk."}, "root_gb": {**_INT, "description": "0 means all remaining space."}},
          installer.REQUIRED)},
 ]
 
@@ -120,6 +122,7 @@ class Agent:
         self.real, self.out_dir = real, out_dir
         self.system = system  # set when installs are real
         self.messages = []
+        self.said = []        # what the user typed, to tell their choices from the AI's guesses
 
     def _instructions(self):
         if self.system:
@@ -130,6 +133,7 @@ class Agent:
     # ---- the loop -----------------------------------------------------
     def ask(self, text):
         self.messages.append({"role": "user", "content": [{"type": "text", "text": text}]})
+        self.said.append(text)
         steps = 0
         try:
             while True:
@@ -242,6 +246,7 @@ class Agent:
 
     def _tool_ask_user(self, question, options):
         index, label = self.ui.choose(question, [(o["label"], o.get("detail", "")) for o in options])
+        self.said.append(label)
         return {"typed": label} if index is None else {"choice": label}
 
     def _tool_install_form(self):
@@ -252,7 +257,19 @@ class Agent:
 
     def _tool_install_os(self, **data):
         self._scan()
-        return self._install(installer.make_plan(installer.make_request(data), self.disks, self._release()))
+        plan = installer.make_plan(installer.make_request(data), self.disks, self._release())
+        if not re.search(rf"(?<![\w-]){re.escape(data['username'])}(?![\w-])", "\n".join(self.said)):
+            plan.request.username = self._ask_username(data)
+        return self._install(plan)
+
+    def _ask_username(self, data):
+        """The AI filled in a user name that the user never typed. They need it to sign in, so let them choose."""
+        while True:
+            name = self.ui.text("Choose a user name. You'll sign in with it", data["username"])
+            try:
+                return installer.make_request({**data, "username": name}).username
+            except installer.PlanError as e:
+                self.ui.warn(str(e))
 
     def _release(self):
         return self.system.release if self.system else "26.11"
@@ -269,7 +286,11 @@ class Agent:
         if not done:
             return {"installed": False, "declined": True}
         if not simulated:
-            return {"installed": True, "next": "Restart, remove the USB, sign in and type aimode."}
+            name = plan.request.username
+            self.ui.say(f"\nIt's installed. To start it: type exit, then sudo poweroff, and take out the USB. In a virtual machine, "
+                        f"clear the ISO from its CD drive.\nThen turn it on, sign in as {name} with the password you just chose, "
+                        "and type aimode.")
+            return {"installed": True, "username": name, "note": "The user has already been told how to start it."}
         return {"installed": True, "simulated": True, "files": str(folder)}
 
     def _tool_run_commands(self, summary, commands):

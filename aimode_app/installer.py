@@ -89,7 +89,7 @@ class Request:
     docker: bool = False
     allow_unfree: bool = False
     boot_gb: int = 1
-    swap_gb: int = 8
+    swap_gb: int = -1             # -1 = decide from the space there is
     root_gb: int = 0              # 0 = everything that is left
 
 
@@ -127,7 +127,7 @@ def make_request(data):
     check(all(isinstance(p, str) and re.fullmatch(r"[A-Za-z_][\w-]*(\.[A-Za-z_][\w-]*)*", p, re.A)
               for p in r.packages), "Package names can only use letters, numbers, dashes, _ and dots.")
     check(r.boot_gb in range(1, 5), "Startup files need 1 to 4 GB.")
-    check(0 <= r.swap_gb <= 128, "Swap must be between 0 and 128 GB.")
+    check("swap_gb" not in data or 0 <= r.swap_gb <= 128, "Swap must be between 0 and 128 GB.")
     check(r.root_gb >= 0, "The system size can't be negative.")
     r.packages = list(dict.fromkeys(r.packages))
     return r
@@ -173,10 +173,14 @@ def make_plan(request, disks, release="26.11"):
             raise PlanError(f"This disk already has another Linux system ({', '.join(clash)}). Installing next "
                             "to it isn't supported yet, because its partitions could be mistaken for ours.")
 
-    need = request.boot_gb + request.swap_gb + (request.root_gb or MIN_ROOT_GB)
+    left = space - request.boot_gb - (request.root_gb or MIN_ROOT_GB)  # what swap could use
+    if request.swap_gb < 0:
+        roomy = left >= 8 and (request.root_gb or left >= 8 + MIN_ROOT_GB)
+        request.swap_gb = 8 if roomy else max(0, min(4, left))
+    need = space - left + request.swap_gb
     if space < need:
-        help_text = ""
-        if request.mode == "free_space" and "Windows" in disk.systems:
+        help_text = f" It fits with {left} GB of swap." if left >= 0 else ""
+        if left < 0 and request.mode == "free_space" and "Windows" in disk.systems:
             help_text = (" The user can make room inside Windows: open Disk Management, right-click the C: "
                          "drive, choose Shrink Volume, leave the new space unallocated, then start this USB again.")
         raise PlanError(f"{disk.name} has {space} GB available but this needs at least {need} GB.{help_text}")
@@ -330,7 +334,7 @@ def form(ui, disks, keyboard, release="26.11"):
         data["mode"] = ("free_space", "whole_disk")[i]
 
     i, _ = ui.choose("How should the space be divided?", [
-        ("Decide for me", "Startup files 1 GB, swap 8 GB, the rest for the system."),
+        ("Decide for me", "Startup files 1 GB, up to 8 GB of swap, the rest for the system."),
         ("Let me choose the sizes", "")], allow_text=False)
     if i == 1:
         ui.say("Startup files: what the computer reads first. Swap: overflow space for when memory is full. "
