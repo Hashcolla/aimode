@@ -58,8 +58,9 @@ def keyboard(ui, config):
         label = ui.text("Layout", "us")
     config["keyboard"] = label
     # Only a text console on the installer uses loadkeys. A desktop has its own setting.
-    if os.environ.get("TERM") == "linux" and os.geteuid() == 0 and shutil.which("loadkeys"):
-        if subprocess.run(["loadkeys", label], capture_output=True).returncode:
+    if os.environ.get("TERM") == "linux" and shutil.which("loadkeys"):
+        root = [] if os.geteuid() == 0 else ["sudo", "-n"]
+        if subprocess.run([*root, "loadkeys", label], capture_output=True).returncode:
             ui.warn(f"Couldn't load the layout '{label}', so the current one stays active.")
 
 
@@ -98,7 +99,8 @@ def ai_key(ui, config, model):
     while True:
         if not key:
             ui.say("\nType your Gemini API key, or press Enter to skip the AI for now.")
-            ui.say("Get one at https://aistudio.google.com/apikey. To avoid typing it here, put it in a .env file (see README).", "dim")
+            ui.say("Get one at https://aistudio.google.com/apikey. To paste it instead of typing, connect to this computer "
+                   "over SSH, or put it in a .env file (see README).", "dim")
             ask = ui.text if ui.confirm("Show the key while you type?") else ui.secret
             key, source, typed = ask("API key").strip(), "what you typed", True
             if not key:

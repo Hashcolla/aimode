@@ -1,0 +1,36 @@
+name: Bootable image
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - run: python3 -m unittest discover tests
+
+  iso:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: arm, system: aarch64-linux, runner: ubuntu-24.04-arm }
+          - { name: intel, system: x86_64-linux, runner: ubuntu-24.04 }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: cachix/install-nix-action@v32
+      - run: nix build .#packages.${{ matrix.system }}.iso --print-build-logs
+      - uses: actions/upload-artifact@v7
+        with:
+          name: aios-${{ matrix.name }}
+          path: result/iso/*.iso
+          compression-level: 0
+          retention-days: 14

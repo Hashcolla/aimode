@@ -6,7 +6,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from . import installer, state
+from . import installer, realdisk, state
 from .policy import Level, classify, safe_argv
 from .provider import ProviderError
 from .ui import Cancelled, clean
@@ -36,7 +36,7 @@ declines, don't try to reach the same result in a different way.
 - Never ask for passwords or keys. The system collects those privately.
 - {mode}
 
-ON NIXOS (get_system_info tells you which system this is)
+ON NIXOS, WHICH AI OS IS BUILT ON (get_system_info tells you which system this is)
 - Never use apt, dnf, pacman, npm -g or nix-env. Ordinary downloaded programs often don't start.
 - To install or set up something for good, change /etc/nixos/configuration.nix. Read it first. Then, in one \
 run_commands call: copy it to configuration.nix.bak, make the smallest edit that works, check it with \
@@ -54,7 +54,7 @@ zone, desktop, apps. Give one example.
 - If another system is on the disk, never choose whole_disk unless the user clearly asked to erase it.
 - Before install_os, offer to decide the partition sizes for them unless they already gave sizes or said to decide.
 - Then call install_os. It shows the final plan and asks for the final yes, so don't repeat the plan.
-- In this version the disks are made up and the install is a simulation. Say so when you report the result.
+- {install}
 
 STYLE
 Plain text for a terminal: no Markdown, no headings, no asterisks for emphasis. Short, friendly and honest. Never say \
@@ -63,6 +63,13 @@ something was done if the result says it was simulated, declined or failed."""
 SIMULATED = ("PRACTICE MODE is on: commands that only read really run. Any command that would change something is shown "
              "to the user but NOT run, and its result says simulated. The user can restart with --real to run them.")
 REAL = "Commands really run after the user approves them."
+LIVE = (REAL + " This is the live USB: nothing is installed yet, and everything except an install is lost on restart. Here, "
+        "add programs with \"nix profile add nixpkgs#NAME\" instead of editing configuration.nix, and say that they "
+        "disappear on restart.")
+FAKE_INSTALL = "In this version the disks are made up and the install is a simulation. Say so when you report the result."
+REAL_INSTALL = ("The disks are real, and install_os really changes them. After it worked, tell the user to restart, remove the "
+                "USB (or eject the ISO in a virtual machine), sign in with their user name and type aimode.")
+INSTALLED = "This system is already installed. Installing it on another disk only works from the live USB."
 
 
 def _schema(properties, required=()):
@@ -108,10 +115,17 @@ TOOLS = [
 
 
 class Agent:
-    def __init__(self, client, ui, disks, config, real=False, out_dir="aimode-output"):
+    def __init__(self, client, ui, disks, config, real=False, out_dir="aimode-output", system=None):
         self.client, self.ui, self.disks, self.config = client, ui, disks, config
         self.real, self.out_dir = real, out_dir
+        self.system = system  # set when installs are real
         self.messages = []
+
+    def _instructions(self):
+        if self.system:
+            return SYSTEM.format(mode=LIVE if self.system.live else REAL,
+                                 install=REAL_INSTALL if self.system.live else INSTALLED)
+        return SYSTEM.format(mode=REAL if self.real else SIMULATED, install=FAKE_INSTALL)
 
     # ---- the loop -----------------------------------------------------
     def ask(self, text):
@@ -177,7 +191,7 @@ class Agent:
         self.ui.thinking(True)
         try:
             content, reason = self.client.send(
-                SYSTEM.format(mode=REAL if self.real else SIMULATED), TOOLS, self.messages, on_text)
+                self._instructions(), TOOLS, self.messages, on_text)
         finally:
             if shown:
                 self.ui.stream_end()
@@ -207,7 +221,7 @@ class Agent:
             if call["name"] not in {t["name"] for t in TOOLS} or handler is None:
                 raise ValueError(f"There is no tool called {call['name']}.")
             result = handler(**call["input"])
-        except (installer.PlanError, ValueError, TypeError, KeyError, OSError) as e:
+        except (installer.PlanError, realdisk.InstallError, ValueError, TypeError, KeyError, OSError) as e:
             state.debug(f"tool {call['name']} failed: {type(e).__name__}: {e}")
             result = {"error": str(e)}
         return {"type": "tool_result", "tool_use_id": call["id"], "is_error": "error" in result,
@@ -215,25 +229,47 @@ class Agent:
 
     # ---- tools --------------------------------------------------------
     def _tool_get_system_info(self):
+        self._scan()
         return {**system_info(), "keyboard": self.config.get("keyboard", "us"),
                 "install_disks": [d.describe() for d in self.disks],
-                "note": "install_disks are made up for this prototype."}
+                "note": "Disks that are in use are left out." if self.system else
+                        "install_disks are made up for this prototype."}
+
+    def _scan(self):
+        """Look again each time: a disk may have been plugged in or changed."""
+        if self.system:
+            self.disks = realdisk.list_disks() if self.system.live else []
 
     def _tool_ask_user(self, question, options):
         index, label = self.ui.choose(question, [(o["label"], o.get("detail", "")) for o in options])
         return {"typed": label} if index is None else {"choice": label}
 
     def _tool_install_form(self):
-        return self._install(installer.form(self.ui, self.disks, self.config.get("keyboard", "us")))
+        self._scan()
+        if not self.disks:
+            raise installer.PlanError("I can't find a disk to install on." if not self.system or self.system.live else INSTALLED)
+        return self._install(installer.form(self.ui, self.disks, self.config.get("keyboard", "us"), self._release()))
 
     def _tool_install_os(self, **data):
-        return self._install(installer.make_plan(installer.make_request(data), self.disks))
+        self._scan()
+        return self._install(installer.make_plan(installer.make_request(data), self.disks, self._release()))
+
+    def _release(self):
+        return self.system.release if self.system else "26.11"
 
     def _install(self, plan):
-        done, folder = installer.confirm_and_install(plan, self.ui, self.out_dir)
-        state.log("install", approved=done, simulated=True, disk=plan.disk.name, mode=plan.request.mode)
+        simulated = self.system is None
+        details = {"simulated": simulated, "disk": plan.disk.name, "mode": plan.request.mode}
+        try:
+            done, folder = installer.confirm_and_install(plan, self.ui, self.out_dir, system=self.system)
+        except realdisk.InstallError as e:
+            state.log("install failed", error=str(e), **details)
+            raise
+        state.log("install", approved=done, **details)
         if not done:
             return {"installed": False, "declined": True}
+        if not simulated:
+            return {"installed": True, "next": "Restart, remove the USB, sign in and type aimode."}
         return {"installed": True, "simulated": True, "files": str(folder)}
 
     def _tool_run_commands(self, summary, commands):
@@ -342,8 +378,12 @@ def system_info():
         graphics = [line.split(": ", 1)[1] for line in out.splitlines() if "VGA" in line or "3D controller" in line]
     except (OSError, subprocess.TimeoutExpired, IndexError):
         pass
+    release = _read("/etc/os-release")
+    name = field(release, "PRETTY_NAME", "=") or platform.system()
+    if field(release, "ID", "=") == "nixos" and "nixos" not in name.lower():
+        name += ", built on NixOS"
     return {
-        "system": field(_read("/etc/os-release"), "PRETTY_NAME", "=") or platform.system(),
+        "system": name,
         "kernel": platform.release(),
         "cpu": field(_read("/proc/cpuinfo"), "model name", ":") or platform.machine(),
         "memory_gb": round(int(memory.split()[0]) / 1024 ** 2) if memory else None,

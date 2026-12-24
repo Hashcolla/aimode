@@ -14,7 +14,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from aimode_app import cli, installer, provider, setup, state  # noqa: E402
+from aimode_app import cli, installer, provider, realdisk, setup, state, system  # noqa: E402
 from aimode_app.agent import Agent, run  # noqa: E402
 from aimode_app.installer import PlanError, make_plan, make_request, nix_config, repart_files  # noqa: E402
 from aimode_app.policy import Level, classify  # noqa: E402
@@ -44,7 +44,7 @@ class FakeUI:
         return (a, options[a][0]) if isinstance(a, int) else (None, a)
     def paint(self, t, *_): return t
     def _show(self, t="", *_): self.seen.append(str(t))
-    say = title = status = ok = warn = error = thinking = stream = _show
+    say = title = status = ok = warn = error = thinking = stream = progress = _show
     def stream_end(self): self.seen.append("<end>")
 
 
@@ -294,6 +294,138 @@ class NixOSTest(Isolated):
             with mock.patch("aimode_app.agent.system_info", lambda: {"system": system}):
                 a.ask("install node and docker")
             self.assertIn(word, json.dumps(self.results(a)[1]["ran"]))
+
+
+GIB = 1024 ** 3
+
+
+def lsblk(name="sda", size=60, parts=(), **kw):
+    """One disk as lsblk prints it. parts: (start GB, size GB, type, format)."""
+    base = {"model": "Test", "ro": False, "fstype": None, "label": None, "parttype": None, "partuuid": None,
+            "pttype": "gpt" if parts else None, "mountpoints": [None], "start": None}
+    children = [{**base, "name": f"{name}{i}", "type": "part", "size": int(length * GIB), "start": int(start * GIB) // 512,
+                 "parttype": kind, "fstype": fmt, "partuuid": f"id-{i}"}
+                for i, (start, length, kind, fmt) in enumerate(parts, 1)]
+    return {**base, "name": name, "type": "disk", "size": size * GIB, **({"children": children} if children else {}), **kw}
+
+
+BASIC = "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7"
+WINDOWS = [(0.001, 0.1, realdisk._ESP, "vfat"), (0.2, 20, BASIC, "ntfs"), (59, 0.5, BASIC, "ntfs")]
+
+
+class RealDiskTest(Isolated):
+    def disks(self, *devices):
+        return realdisk.parse_disks({"blockdevices": list(devices)})
+
+    def test_windows_and_the_gap_next_to_it(self):
+        disk, = self.disks(lsblk(parts=WINDOWS))
+        self.assertEqual([p.type for p in disk.partitions], ["esp", "windows", "other"])
+        self.assertEqual((disk.systems, disk.largest_free_gb), (["Windows"], 38))
+        plan = make_plan(make_request({**BASE, "disk": "sda", "swap_gb": 4}), [disk])
+        self.assertEqual(plan.esp_id, "id-1")
+        self.assertIn("by-partuuid/id-1", nix_config(plan))
+        self.assertNotIn("id-1", json.dumps(disk.describe()))
+
+    def test_empty_disk(self):
+        disk, = self.disks(lsblk())
+        self.assertEqual((disk.partitions, disk.largest_free_gb), ([], 59))
+
+    def test_disks_in_use_or_unusable_are_left_out(self):
+        used = lsblk("sdb", parts=[(1, 10, BASIC, "vfat")])
+        used["children"][0]["mountpoints"] = ["/iso"]
+        self.assertEqual(self.disks(used, lsblk("sdc", 4), lsblk("sdd", ro=True), lsblk("sr0", type="rom")), [])
+
+    def test_data_without_partitions_is_not_called_empty(self):
+        disk, = self.disks(lsblk(fstype="ext4"))
+        self.assertEqual((disk.systems, disk.largest_free_gb), (["Another Linux"], 0))
+
+    def test_old_partition_style_can_only_be_erased(self):
+        disks = self.disks(lsblk(parts=[(0.001, 20, "0x7", "ntfs")], pttype="dos"))
+        with self.assertRaisesRegex(PlanError, "MBR"):
+            make_plan(make_request({**BASE, "disk": "sda"}), disks)
+        make_plan(make_request({**BASE, "disk": "sda", "mode": "whole_disk"}), disks)
+
+    def test_partition_ids_match_the_config(self):
+        plan = make_plan(make_request({**BASE, "disk": "sda", "mode": "whole_disk"}), self.disks(lsblk()))
+        files, config = "".join(repart_files(plan).values()), nix_config(plan)
+        self.assertEqual(len(set(plan.ids)), 3)
+        for one in plan.ids:
+            self.assertIn(f"UUID={one}", files)
+            self.assertIn(f"by-partuuid/{one}", config)
+
+    def live(self, **kw):
+        return system.System(True, True, "/src", "26.11", **kw)
+
+    def test_a_changed_disk_stops_the_install(self):
+        before, = self.disks(lsblk())
+        plan = make_plan(make_request({**BASE, "disk": "sda", "mode": "whole_disk"}), [before])
+        with mock.patch.object(realdisk, "list_disks", return_value=self.disks(lsblk(parts=WINDOWS))), \
+                mock.patch.object(realdisk, "Runner") as runner, self.assertRaisesRegex(realdisk.InstallError, "nothing was touched"):
+            realdisk.install(plan, "$y$x", FakeUI(), self.dir, self.live())
+        runner.return_value.assert_not_called()
+
+    def test_commands_for_each_kind_of_install(self):
+        cases = [("whole_disk", WINDOWS, "force"), ("free_space", WINDOWS, "refuse"), ("free_space", (), "allow")]
+        for mode, parts, empty in cases:
+            with self.subTest(mode=mode, parts=bool(parts)):
+                disks = self.disks(lsblk(parts=parts))
+                plan = make_plan(make_request({**BASE, "disk": "sda", "mode": mode}), disks)
+                with mock.patch.object(realdisk, "list_disks", return_value=disks), \
+                        mock.patch.object(realdisk, "Runner") as runner, mock.patch.object(realdisk, "_bring_settings"):
+                    realdisk.install(plan, "$y$x", FakeUI(), self.dir, self.live())
+                ran = [" ".join(map(str, c.args)) for c in runner.return_value.call_args_list]
+                self.assertIn(f"--empty={empty}", ran[0])
+                self.assertIn("--dry-run=yes", ran[0])
+                self.assertIn("--dry-run=no", ran[1])
+                self.assertEqual(any("/mnt/efi" in c for c in ran), mode == "free_space" and bool(parts))
+                self.assertIn("umount -R /mnt", ran)
+
+    def test_a_failed_step_unmounts_and_is_reported(self):
+        disks = self.disks(lsblk())
+
+        def fake(*argv, **_):
+            if argv[0] == "nixos-install":
+                raise realdisk.InstallError("nixos-install failed: no internet")
+        data = {**BASE, "disk": "sda", "mode": "whole_disk"}
+        a = Agent(ScriptedAI([("install_os", data)], "ok"), FakeUI(True, "pw", "pw"), [], {}, True, self.dir, self.live())
+        with mock.patch.object(realdisk, "list_disks", return_value=disks), mock.patch.object(realdisk, "check"), \
+                mock.patch.object(realdisk, "hash_password", return_value="$y$x"), mock.patch.object(realdisk, "Runner") as runner:
+            runner.return_value.side_effect = fake
+            a.ask("go")
+        self.assertIn("no internet", self.results(a)[0]["error"])
+        self.assertIn(mock.call("umount", "-R", "/mnt"), runner.return_value.call_args_list)
+        self.assertNotIn("pw", json.dumps(a.messages))
+
+    def test_a_failed_install_gives_the_free_space_back(self):
+        disks = self.disks(lsblk(parts=WINDOWS))
+        plan = make_plan(make_request({**BASE, "disk": "sda"}), disks)
+        found = {"blockdevices": [{"partn": None, "partuuid": None, "children": [
+            {"partn": 2, "partuuid": "id-2"}, {"partn": 4, "partuuid": plan.ids[0]}, {"partn": 5, "partuuid": plan.ids[1]}]}]}
+        with mock.patch.object(realdisk, "list_disks", return_value=disks), mock.patch.object(realdisk, "Runner") as runner, \
+                mock.patch("subprocess.run", return_value=mock.Mock(stdout=json.dumps(found))):
+            runner.return_value.side_effect = [None, None, None, realdisk.InstallError("mount failed")] + [None] * 9
+            with self.assertRaises(realdisk.InstallError):
+                realdisk.install(plan, "$y$x", FakeUI(), self.dir, self.live())
+        self.assertIn(mock.call("sfdisk", "--delete", "/dev/sda", 4, 5), runner.return_value.call_args_list)
+
+    def test_only_the_live_system_can_install(self):
+        a = Agent(ScriptedAI([("install_os", {**BASE, "disk": "sda"}), ("install_form", {})], "ok"), FakeUI(), [], {}, True,
+                  self.dir, system.System(True, False, "/src", "26.11"))
+        a.ask("go")
+        self.assertTrue(all("error" in r for r in self.results(a)))
+
+    def test_runner_reports_the_last_lines(self):
+        with mock.patch("os.geteuid", return_value=0):
+            run_step = realdisk.Runner(FakeUI())
+            self.assertEqual(run_step("cat", stdin="hello\n"), "hello")
+            with self.assertRaisesRegex(realdisk.InstallError, "sh failed: broken"):
+                run_step("sh", "-c", "echo broken; exit 1", note="Trying")
+
+    def test_system_file(self):
+        self.assertFalse(system.load(self.dir / "none").ours)
+        path = self.dir / "system.json"
+        path.write_text('{"live": true, "source": "/src", "release": "26.11"}')
+        self.assertEqual(system.load(path), self.live())
 
 
 class GeminiTest(Isolated):
