@@ -6,6 +6,7 @@ is a fixed list of steps: the AI can fill in a request, but it can't change what
 import json
 import os
 import queue
+import re
 import subprocess
 import threading
 import time
@@ -18,6 +19,7 @@ from .installer import Disk, Partition, PlanError, nix_config, repart_files
 GIB = 1024 ** 3
 MIB = 1024 ** 2
 SECTOR = 512            # lsblk always reports START in these
+_STORE = re.compile(r"/nix/store/[a-z0-9]{32}-")  # only noise in a progress line
 MIN_DISK_GB = 8         # hides card readers and tiny USB sticks
 MOUNT = "/mnt"
 CHANNEL = "/nix/var/nix/profiles/per-user/root/channels/nixos"
@@ -154,7 +156,7 @@ class Runner:
                     state.debug(line)
                 if note:
                     minutes, seconds = divmod(int(time.monotonic() - start), 60)
-                    self.ui.progress(f"{note} {minutes}:{seconds:02}  {last[-1] if last else ''}")
+                    self.ui.progress(f"{note} {minutes}:{seconds:02}  {_STORE.sub('', last[-1]) if last else ''}")
             code = process.wait()
         except BaseException:
             process.terminate()
