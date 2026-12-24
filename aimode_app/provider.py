@@ -15,12 +15,16 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from . import state
+
 HOST = "generativelanguage.googleapis.com"
 DEFAULT_MODEL = "gemma-4-26b-a4b-it"
 
 # Models in Google's list that can't hold a normal text conversation.
 _NOT_CHAT = re.compile(r"tts|image|audio|embedding|live|robotics|computer-use|vision|transcri|translat|aqa")
 # Schema words the API may not know. Our own code checks the values anyway.
+# Longest silence to accept, in seconds, before giving up on an answer or on the model list.
+ANSWER_TIMEOUT, LIST_TIMEOUT = 90, 20
 _SKIP_SCHEMA = {"additionalProperties", "minItems", "maxItems"}
 
 
@@ -38,6 +42,7 @@ class Gemini:
         self.model = model or DEFAULT_MODEL
         self.url = url or f"https://{HOST}/v1beta"
         self.count = 0
+        self.notice = lambda text: None  # called with news about delays
 
     # ---- models -------------------------------------------------------
     def models(self):
@@ -82,6 +87,7 @@ class Gemini:
         for _ in range(3):
             content, reason, blocked = self._request(path, body, read)
             blocks = self._blocks(content)
+            state.debug(f"answer ended: reason={reason or 'none'} blocked={blocked} parts={[b['type'] for b in blocks]}")
             if blocked or reason in ("SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII"):
                 return [], "refusal"
             if reason == "MAX_TOKENS":
@@ -90,6 +96,7 @@ class Gemini:
             if blocks and reason == "STOP":
                 return [{"type": "gemini", "content": content}] + blocks, reason
             # An empty or unfinished answer, or a garbled tool call. Smaller models do this now and then, so ask again.
+            self.notice("The AI's answer was incomplete. Asking again...")
         raise ProviderError(f"The AI gave an answer I couldn't use ({reason or 'empty'}). "
                             "Try again, or type model to pick a stronger one.")
 
@@ -139,23 +146,41 @@ class Gemini:
             raise ProviderError("That doesn't look like an API key.", bad_key=True)
         request = urllib.request.Request(self.url + path, json.dumps(body).encode() if body else None,
                                          {"x-goog-api-key": self.key, "content-type": "application/json"})
+        what = f"{self.model} ({len(request.data)} bytes)" if body else "model list"
+        timeout = ANSWER_TIMEOUT if body else LIST_TIMEOUT
         for attempt in range(attempts):
             last = attempt == attempts - 1
+            start = time.monotonic()
+            state.debug(f"request {attempt + 1}/{attempts}: {what}")
             try:
-                with urllib.request.urlopen(request, timeout=300) as response:
-                    return read(response)
+                with urllib.request.urlopen(request, timeout=timeout) as response:
+                    state.debug(f"Google started answering after {time.monotonic() - start:.1f}s")
+                    result = read(response)
+                state.debug(f"finished after {time.monotonic() - start:.1f}s")
+                return result
             except urllib.error.HTTPError as e:
                 message, delay = _explain(e)
+                state.debug(f"ERROR {e.code} after {time.monotonic() - start:.1f}s: {message}"
+                            + (f" (Google asks to wait {delay:g}s)" if delay else ""))
                 if e.code == 401 or (e.code in (400, 403) and "api key" in message.lower()):
                     raise ProviderError(f"Google didn't accept the API key: {message}", bad_key=True) from None
                 if e.code == 404 and body:
                     raise ProviderError(f"Google doesn't offer {self.model} to this key. Type model to pick another.") from None
                 if e.code not in (429, 500, 502, 503, 504) or last or (delay or 0) > 60:
                     raise ProviderError(f"Google said: {message} (error {e.code})") from None
-                time.sleep(delay if delay is not None else 2 ** attempt)
+                wait = delay if delay is not None else 2 ** attempt
+                self.notice(f"Google {'is limiting how often you can ask' if e.code == 429 else 'is busy'} "
+                            f"(error {e.code}). Trying again in {wait:g}s...")
+                time.sleep(wait)
             except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError) as e:
+                state.debug(f"ERROR after {time.monotonic() - start:.1f}s: {type(e).__name__}: {e}")
+                if isinstance(e, TimeoutError) or isinstance(getattr(e, "reason", None), TimeoutError):
+                    # Waiting this long again would look like a freeze.
+                    raise ProviderError(f"Google sent nothing for {timeout} seconds, so I stopped waiting. "
+                                        "Try again, or type model to pick another one.") from None
                 if last:
                     raise ProviderError(f"Couldn't reach Google ({getattr(e, 'reason', e)}).") from None
+                self.notice(f"Google's answer failed ({getattr(e, 'reason', e)}). Trying again...")
                 time.sleep(2 ** attempt)
 
 

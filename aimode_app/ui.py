@@ -6,6 +6,8 @@ import re
 import shutil
 import sys
 import textwrap
+import threading
+import time
 
 _BIDI = "\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069"
 _CONTROL = re.compile(f"[\x00-\x08\x0b-\x1f\x7f-\x9f{_BIDI}]")
@@ -27,6 +29,7 @@ class ShellUI:
     def __init__(self):
         self.color = sys.stdout.isatty() and "NO_COLOR" not in os.environ
         self._start_stream()
+        self._waiting = None
 
     def paint(self, text, *styles):
         if not self.color:
@@ -99,9 +102,30 @@ class ShellUI:
         self.say(f"  {text}", "dim")
 
     def thinking(self, on):
-        """A note that disappears again when the answer arrives."""
-        if sys.stdout.isatty():
-            print(self.paint("  Thinking...", "dim") if on else "\r\x1b[K", end="", flush=True)
+        """A note that counts the seconds and disappears again when the answer arrives."""
+        if not sys.stdout.isatty():
+            return
+        if self._waiting:
+            stop, thread = self._waiting
+            stop.set()
+            thread.join()
+            self._waiting = None
+        if on:
+            stop = threading.Event()
+            thread = threading.Thread(target=self._count, args=(stop,), daemon=True)
+            self._waiting = stop, thread
+            thread.start()
+        else:
+            print("\r\x1b[K", end="", flush=True)
+
+    def _count(self, stop):
+        start = time.monotonic()
+        while True:
+            seconds = int(time.monotonic() - start)
+            note = f" {seconds}s (Ctrl+C to stop)" if seconds >= 3 else ""
+            print("\r\x1b[K" + self.paint(f"  Thinking...{note}", "dim"), end="", flush=True)
+            if stop.wait(1):
+                return
 
     def ok(self, text):
         self._mark("✓", "green", text)

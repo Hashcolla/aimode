@@ -62,7 +62,18 @@ what commands print. Don't point it at private files.
 
     --disks windows|full|empty|linux|two   which pretend disk the installer sees
     --model NAME                           use a model without the picker
+    --log                                  watch errors and technical details live
     --reset                                forget the saved keyboard, model and API key
+
+## When something goes wrong
+
+Watch errors live in a second terminal while you use aimode in the first one:
+
+    ./aimode --log
+
+Or type `log` inside aimode to see the last 20 lines. The file is `~/.local/state/aimode/debug.log`. It has request
+times, Google's error messages, retries, the commands that ran, the end of what failed commands printed, and crashes. Your
+API key and your conversation are not written to it, but read it before you share it, because commands can hold private details.
 
 ## What is real and what isn't
 
@@ -100,7 +111,7 @@ root helper.
     aimode_app/ui.py          shell interface (a graphical one can replace this class)
     aimode_app/state.py       settings and activity log
 
-Settings are in `~/.config/aimode/`, and the log of what was approved is in `~/.local/state/aimode/`.
+Settings are in `~/.config/aimode/`, and the logs are in `~/.local/state/aimode/`.
 
 ## Test
 

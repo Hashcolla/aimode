@@ -14,7 +14,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from aimode_app import installer, provider, setup, state  # noqa: E402
+from aimode_app import cli, installer, provider, setup, state  # noqa: E402
 from aimode_app.agent import Agent, run  # noqa: E402
 from aimode_app.installer import PlanError, make_plan, make_request, nix_config, repart_files  # noqa: E402
 from aimode_app.policy import Level, classify  # noqa: E402
@@ -365,7 +365,7 @@ class GeminiTest(Isolated):
             self.assertEqual(self.results(a), [])
             shown = [s for s in ui.seen if s not in ("True", "False")]
             self.assertEqual((shown[0], shown[1], shown[3:]), ("I will", "<end>", ["fine", "<end>"]))
-            self.assertIn("asking again", shown[2])
+            self.assertIn("again...", shown[2])
 
     def test_stream_looks_like_say(self):
         text = ("Here is a fairly long sentence that has to wrap somewhere near the edge.\r\n\n- a list item that is also "
@@ -381,6 +381,37 @@ class GeminiTest(Isolated):
                     ui.stream("\n\n")
                     ui.stream_end()
                 self.assertEqual(got.getvalue(), want.getvalue(), size)
+
+    def test_waiting_is_explained_and_logged(self):
+        client, _ = self.serve((503, {"error": {"message": "high demand"}}), reply({"text": "PRIVATE"}))
+        client.key = "sekret"
+        ui = FakeUI()
+        self.agent(client, ui).ask("MYQUESTION")
+        self.assertTrue(any("busy" in s for s in ui.seen))
+        log = state.debug_path().read_text()
+        self.assertIn("ERROR 503", log)
+        self.assertIn("high demand", log)
+        for private in ("sekret", "PRIVATE", "MYQUESTION"):
+            self.assertNotIn(private, log)
+        self.assertEqual(state.debug_path().stat().st_mode & 0o777, 0o600)
+
+    def test_silence_ends_with_an_error(self):
+        client, seen = self.serve()
+        with mock.patch("urllib.request.urlopen", side_effect=TimeoutError("timed out")) as opened:
+            ui = FakeUI()
+            self.agent(client, ui).ask("hi")
+        self.assertEqual(opened.call_count, 1)
+        self.assertTrue(any("sent nothing" in s for s in ui.seen))
+        self.assertIn("TimeoutError", state.debug_path().read_text())
+
+    def test_a_bug_is_logged_and_does_not_end_the_session(self):
+        with mock.patch("builtins.input", side_effect=["1", "1", "boom", "log", "exit"]), \
+                mock.patch("getpass.getpass", return_value="x"), \
+                mock.patch.object(cli.Agent, "ask", side_effect=RuntimeError("oops")), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(cli.main(["--demo"]), 0)
+        self.assertIn("went wrong inside aimode", out.getvalue())
+        self.assertIn("RuntimeError: oops", out.getvalue().split("went wrong")[1])
 
     def test_stopping_midway_keeps_history_valid(self):
         q = call("ask_user", {"question": "q", "options": [{"label": "a", "detail": ""}]})

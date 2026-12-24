@@ -1,8 +1,10 @@
-"""Settings, the API key and the activity log."""
+"""Settings, the API key, the activity log and the debug log."""
 import json
 import os
 import time
 from pathlib import Path
+
+from .ui import clean
 
 
 def _base(var, fallback):
@@ -17,6 +19,11 @@ def log_path():
     return _base("XDG_STATE_HOME", ".local/state") / "log.jsonl"
 
 
+def debug_path():
+    return _base("XDG_STATE_HOME", ".local/state") / "debug.log"
+
+
+MAX_DEBUG = 1_000_000
 KEY_NAMES = ("GEMINI_API_KEY", "GOOGLE_API_KEY")
 ENV_FILE = Path(__file__).resolve().parent.parent / ".env"
 
@@ -67,3 +74,22 @@ def log(event, **details):
             f.write(json.dumps({"time": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "event": event, **details}) + "\n")
     except OSError:
         pass  # a full disk must not stop the user from working
+
+
+def debug(text):
+    """Technical details for finding problems. Never pass the API key or the conversation."""
+    try:
+        path = debug_path()
+        if path.exists() and path.stat().st_size > MAX_DEBUG:
+            path.replace(path.with_suffix(".old.log"))
+        with _open_private(path, os.O_APPEND) as f:
+            f.write(time.strftime("%m-%d %H:%M:%S  ") + clean(text).replace("\n", "\n    ") + "\n")
+    except OSError:
+        pass
+
+
+def debug_tail(lines=20):
+    try:
+        return debug_path().read_text(encoding="utf-8", errors="replace").splitlines()[-lines:]
+    except OSError:
+        return []

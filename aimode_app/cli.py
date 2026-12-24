@@ -1,6 +1,9 @@
 """The aimode command."""
 import argparse
+import os
+import platform
 import re
+import traceback
 
 from . import installer, setup, state
 from .agent import Agent
@@ -19,6 +22,7 @@ A few words work without the AI:
   setup          connect to the internet or change the AI key
   model          pick a different AI model
   clear          start a new conversation
+  log            show recent errors and technical details
   help           show this
   exit           leave"""
 
@@ -38,6 +42,12 @@ def welcome(ui, client, real):
     else:
         ui.say("Practice mode: commands that would change something are shown but not run. Start with --real to run them.")
     ui.say("\nSay install whenever you want this on your disk. Type help for ideas.", "dim")
+
+
+def show_log(ui):
+    for line in state.debug_tail() or ["The log is empty."]:
+        ui.say(line)
+    ui.say("\nTo watch it live, run this in a second terminal: ./aimode --log", "dim")
 
 
 def manual_install(ui, agent):
@@ -61,11 +71,17 @@ def main(argv=None):
                    help="which pretend disk the installer sees (default: windows)")
     p.add_argument("--model", help=f"use this Gemini API model (suggested: {DEFAULT_MODEL})")
     p.add_argument("--reset", action="store_true", help="forget the saved keyboard, model and AI key, then start fresh")
+    p.add_argument("--log", action="store_true", help="watch errors and technical details live (Ctrl+C to leave)")
     args = p.parse_args(argv)
+    if args.log:
+        state.debug("log opened")
+        print(f"Watching {state.debug_path()} (Ctrl+C to leave)\n", flush=True)
+        os.execvp("tail", ["tail", "-n", "30", "-F", str(state.debug_path())])
     if args.demo and args.real:
         p.error("--demo and --real can't be used together")
 
     ui = ShellUI()
+    state.debug(f"aimode started: {'demo' if args.demo else 'real' if args.real else 'practice'} mode, Python {platform.python_version()}")
     if args.reset:
         state.config_path().unlink(missing_ok=True)
     config = {} if args.demo else state.load()
@@ -98,6 +114,8 @@ def main(argv=None):
                 break
             elif word in ("help", "?"):
                 ui.say(HELP)
+            elif word == "log":
+                show_log(ui)
             elif word == "clear":
                 agent.messages.clear()
                 ui.ok("New conversation")
@@ -118,5 +136,8 @@ def main(argv=None):
             ui.error(str(e))
         except (Cancelled, KeyboardInterrupt):
             ui.warn("Stopped.")
+        except Exception as e:  # a bug in aimode: keep the session alive and keep the details
+            state.debug("BUG\n" + traceback.format_exc())
+            ui.error(f"Something went wrong inside aimode ({type(e).__name__}). Type log to see the details.")
     ui.say("Bye!")
     return 0

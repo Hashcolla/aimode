@@ -140,8 +140,10 @@ class Agent:
                 for call in calls:
                     results.append(self._call(call))
         except ProviderError as e:
+            state.debug(f"gave up: {e}")
             self.ui.error(str(e))
         except (Cancelled, KeyboardInterrupt):
+            state.debug("stopped by the user")
             self.ui.warn("Stopped.")
         finally:
             self._repair()
@@ -153,16 +155,25 @@ class Agent:
         def on_text(piece):
             nonlocal shown
             if piece is None:
-                self.ui.stream_end()
-                self.ui.status("That answer broke off, so I'm asking again.")
-                self.ui.thinking(True)
-                shown = False
+                if shown:
+                    notice("That answer broke off, so I'm asking again.")
                 return
             if not shown:
                 self.ui.thinking(False)
                 shown = True
             self.ui.stream(piece)
 
+        def notice(text):
+            nonlocal shown
+            if shown:
+                self.ui.stream_end()
+                shown = False
+            else:
+                self.ui.thinking(False)
+            self.ui.status(text)
+            self.ui.thinking(True)
+
+        self.client.notice = notice
         self.ui.thinking(True)
         try:
             content, reason = self.client.send(
@@ -197,6 +208,7 @@ class Agent:
                 raise ValueError(f"There is no tool called {call['name']}.")
             result = handler(**call["input"])
         except (installer.PlanError, ValueError, TypeError, KeyError, OSError) as e:
+            state.debug(f"tool {call['name']} failed: {type(e).__name__}: {e}")
             result = {"error": str(e)}
         return {"type": "tool_result", "tool_use_id": call["id"], "is_error": "error" in result,
                 "content": json.dumps(result, ensure_ascii=False)}
@@ -256,6 +268,7 @@ class Agent:
                 continue
             self.ui.status(f"$ {command}")
             code, output = run(command, level)
+            state.debug(f"command finished with code {code}: {command}" + (f"\n{output.strip()[-500:]}" if code else ""))
             ran.append({"command": command, "exit_code": code, "output": output})
             if code:
                 # Read-only checks fail for ordinary reasons (e.g. not installed yet).
