@@ -99,7 +99,8 @@ def ai_key(ui, config, model):
     while True:
         if not key:
             ui.say("\nType your Gemini API key, or press Enter to skip the AI for now.")
-            ui.say("Get one at https://aistudio.google.com/apikey. To avoid typing it here, put it in a .env file (see README).", "dim")
+            ui.say("Get one at https://aistudio.google.com/apikey. To paste it instead of typing, connect to this computer "
+                   "over SSH, or put it in a .env file (see README).", "dim")
             ask = ui.text if ui.confirm("Show the key while you type?") else ui.secret
             key, source, typed = ask("API key").strip(), "what you typed", True
             if not key:

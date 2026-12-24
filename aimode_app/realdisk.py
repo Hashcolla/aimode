@@ -5,7 +5,9 @@ is a fixed list of steps: the AI can fill in a request, but it can't change what
 """
 import json
 import os
+import queue
 import subprocess
+import threading
 import time
 from collections import deque
 from pathlib import Path
@@ -113,6 +115,13 @@ def hash_password(password):
     return out.stdout.strip()
 
 
+def _read_lines(stream, lines):
+    with stream:
+        for line in stream:
+            lines.put(line)
+    lines.put(None)
+
+
 class Runner:
     """Runs the install steps as root, with everything they print going to the debug log."""
     def __init__(self, ui):
@@ -130,20 +139,27 @@ class Runner:
             if stdin is not None:
                 process.stdin.write(stdin)
                 process.stdin.close()
-            for line in process.stdout:
+            lines = queue.Queue()
+            threading.Thread(target=_read_lines, args=(process.stdout, lines), daemon=True).start()
+            while True:
+                try:
+                    line = lines.get(timeout=1)
+                except queue.Empty:  # a quiet step: keep the clock moving so it doesn't look stuck
+                    line = ""
+                if line is None:
+                    break
                 if line := line.strip():
                     last.append(line)
                     state.debug(line)
-                    if note:
-                        minutes, seconds = divmod(int(time.monotonic() - start), 60)
-                        self.ui.progress(f"{note} {minutes}:{seconds:02}  {line}")
+                if note:
+                    minutes, seconds = divmod(int(time.monotonic() - start), 60)
+                    self.ui.progress(f"{note} {minutes}:{seconds:02}  {last[-1] if last else ''}")
             code = process.wait()
         except BaseException:
             process.terminate()
             process.wait()
             raise
         finally:
-            process.stdout.close()
             if note:
                 self.ui.progress("")
         if code:
