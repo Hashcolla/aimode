@@ -89,7 +89,7 @@ class Request:
     docker: bool = False
     allow_unfree: bool = False
     boot_gb: int = 1
-    swap_gb: int = 8
+    swap_gb: int = -1             # -1 = decide from the space there is
     root_gb: int = 0              # 0 = everything that is left
 
 
@@ -127,7 +127,7 @@ def make_request(data):
     check(all(isinstance(p, str) and re.fullmatch(r"[A-Za-z_][\w-]*(\.[A-Za-z_][\w-]*)*", p, re.A)
               for p in r.packages), "Package names can only use letters, numbers, dashes, _ and dots.")
     check(r.boot_gb in range(1, 5), "Startup files need 1 to 4 GB.")
-    check(0 <= r.swap_gb <= 128, "Swap must be between 0 and 128 GB.")
+    check("swap_gb" not in data or 0 <= r.swap_gb <= 128, "Swap must be between 0 and 128 GB.")
     check(r.root_gb >= 0, "The system size can't be negative.")
     r.packages = list(dict.fromkeys(r.packages))
     return r
@@ -173,10 +173,14 @@ def make_plan(request, disks, release="26.11"):
             raise PlanError(f"This disk already has another Linux system ({', '.join(clash)}). Installing next "
                             "to it isn't supported yet, because its partitions could be mistaken for ours.")
 
-    need = request.boot_gb + request.swap_gb + (request.root_gb or MIN_ROOT_GB)
+    left = space - request.boot_gb - (request.root_gb or MIN_ROOT_GB)  # what swap could use
+    if request.swap_gb < 0:
+        roomy = left >= 8 and (request.root_gb or left >= 8 + MIN_ROOT_GB)
+        request.swap_gb = 8 if roomy else max(0, min(4, left))
+    need = space - left + request.swap_gb
     if space < need:
-        help_text = ""
-        if request.mode == "free_space" and "Windows" in disk.systems:
+        help_text = f" It fits with {left} GB of swap." if left >= 0 else ""
+        if left < 0 and request.mode == "free_space" and "Windows" in disk.systems:
             help_text = (" The user can make room inside Windows: open Disk Management, right-click the C: "
                          "drive, choose Shrink Volume, leave the new space unallocated, then start this USB again.")
         raise PlanError(f"{disk.name} has {space} GB available but this needs at least {need} GB.{help_text}")
@@ -246,7 +250,7 @@ def nix_config(plan):
             f"    extraGroups = [ {groups} ];",
             f'    hashedPasswordFile = "/etc/aios/{r.username}.passwd";', "  };", ""]
     out += {"none": [],
-            "hyprland": ["  programs.hyprland.enable = true;"],
+            "hyprland": ["  programs.aimode.desktop.enable = true;  # The AI OS desktop, built on Hyprland"],
             "gnome": ["  services.displayManager.gdm.enable = true;",
                       "  services.desktopManager.gnome.enable = true;"],
             "kde": ["  services.displayManager.sddm.enable = true;",
@@ -256,9 +260,8 @@ def nix_config(plan):
         out.append("  virtualisation.docker.enable = true;")
     if r.allow_unfree:
         out.append("  nixpkgs.config.allowUnfree = true;")
-    packages = r.packages + (["kitty"] if r.desktop == "hyprland" and "kitty" not in r.packages else [])
-    if packages:
-        out.append(f"  environment.systemPackages = with pkgs; [ {' '.join(packages)} ];")
+    if r.packages:
+        out.append(f"  environment.systemPackages = with pkgs; [ {' '.join(r.packages)} ];")
     out += ["", "  # The release this was first installed with. Don't change it when upgrading.",
             f'  system.stateVersion = "{plan.release}";', "}", ""]
     return "\n".join(out)
@@ -330,7 +333,7 @@ def form(ui, disks, keyboard, release="26.11"):
         data["mode"] = ("free_space", "whole_disk")[i]
 
     i, _ = ui.choose("How should the space be divided?", [
-        ("Decide for me", "Startup files 1 GB, swap 8 GB, the rest for the system."),
+        ("Decide for me", "Startup files 1 GB, up to 8 GB of swap, the rest for the system."),
         ("Let me choose the sizes", "")], allow_text=False)
     if i == 1:
         ui.say("Startup files: what the computer reads first. Swap: overflow space for when memory is full. "
@@ -360,7 +363,7 @@ def form(ui, disks, keyboard, release="26.11"):
     ask("timezone", "Time zone", local_timezone())
     ask("locale", "Language", "en_US.UTF-8")
     _, label = ui.choose("Which desktop?", [
-        ("None", "Text only. You can add one later by asking."), ("Hyprland", "Fast, keyboard-driven tiling windows."),
+        ("None", "Text only. You can add one later by asking."), ("Hyprland", "The AI OS desktop: a dock, an app launcher and aimode open at the start."),
         ("GNOME", "Simple and polished."), ("KDE", "Familiar if you come from Windows.")], allow_text=False)
     data["desktop"] = label.lower()
     return make_plan(make_request(data), disks, release)

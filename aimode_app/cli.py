@@ -64,11 +64,9 @@ def manual_install(ui, agent):
     except (installer.PlanError, realdisk.InstallError) as e:
         ui.error(str(e))
         return
-    if result["installed"] and agent.system:
-        ui.say("\nIt's installed. Type exit, then reboot, and remove the USB. Then sign in as your new user and type aimode.")
-    elif result["installed"]:
+    if result.get("simulated"):
         ui.say(f"\nThe practice install worked. Nothing on your disk changed.\nThe settings it would use are in {result['files']}")
-    else:
+    elif not result["installed"]:
         ui.say("Okay, I didn't install anything.")
 
 

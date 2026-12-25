@@ -229,17 +229,29 @@ class AgentTest(Isolated):
         for typed, ok in (("yes", False), ("nvme0n1", True)):
             answers = [typed] + (["pw", "pw"] if ok else [])
             a = self.agent(ScriptedAI([("install_os", data)], "ok"), FakeUI(*answers))
-            a.ask("go")
+            a.ask("go, user zen")
             self.assertEqual(self.results(a)[0]["installed"], ok)
         self.assertNotIn("pw", json.dumps(a.messages))
         self.assertTrue((Path(self.results(a)[0]["files"]) / "configuration.nix").exists())
+
+    def test_the_user_picks_the_user_name(self):
+        guess = [("install_os", {**BASE, "username": "nixos"})]
+        ui = FakeUI("Bad Name", "zen", False)
+        a = self.agent(ScriptedAI(guess, "ok"), ui)
+        a.ask("install it on nixos-vm")
+        self.assertIn("User          zen", "\n".join(ui.seen))
+        for said, answers in (("user nixos please", [False]), ("install", ["", False])):
+            ui = FakeUI(*answers)
+            self.agent(ScriptedAI(guess, "ok"), ui).ask(said)
+            self.assertIn("User          nixos", "\n".join(ui.seen))
+            self.assertEqual(ui.answers, [])
 
     def test_manual_form(self):
         ui = FakeUI(0, 1, "2", "4", "0", "Bad Name", "zen", "", "Asia/Colombo", "", 1, True, "a", "b", "a", "a")
         r = self.agent(None, ui)._tool_install_form()
         self.assertTrue(r["installed"])
         text = (Path(r["files"]) / "configuration.nix").read_text()
-        self.assertIn("programs.hyprland.enable", text)
+        self.assertIn("programs.aimode.desktop.enable = true;", text)
         self.assertIn("users.users.zen", text)
 
     def test_background_program_does_not_hang(self):
@@ -326,6 +338,14 @@ class RealDiskTest(Isolated):
         self.assertIn("by-partuuid/id-1", nix_config(plan))
         self.assertNotIn("id-1", json.dumps(disk.describe()))
 
+    def test_swap_fits_the_disk(self):
+        for size, swap, root in ((28, 4, 22), (24, 2, 20), (22, 0, 20), (40, 4, 34), (60, 8, 50)):
+            with self.subTest(size=size):
+                plan = make_plan(make_request({**BASE, "disk": "sda", "mode": "whole_disk"}), self.disks(lsblk(size=size)))
+                self.assertEqual((plan.request.swap_gb, plan.new[-1][2]), (swap, root))
+        with self.assertRaisesRegex(PlanError, "fits with 6 GB of swap"):
+            make_plan(make_request({**BASE, "disk": "sda", "mode": "whole_disk", "swap_gb": 8}), self.disks(lsblk(size=28)))
+
     def test_empty_disk(self):
         disk, = self.disks(lsblk())
         self.assertEqual((disk.partitions, disk.largest_free_gb), ([], 59))
@@ -391,7 +411,7 @@ class RealDiskTest(Isolated):
         with mock.patch.object(realdisk, "list_disks", return_value=disks), mock.patch.object(realdisk, "check"), \
                 mock.patch.object(realdisk, "hash_password", return_value="$y$x"), mock.patch.object(realdisk, "Runner") as runner:
             runner.return_value.side_effect = fake
-            a.ask("go")
+            a.ask("go, user zen")
         self.assertIn("no internet", self.results(a)[0]["error"])
         self.assertIn(mock.call("umount", "-R", "/mnt"), runner.return_value.call_args_list)
         self.assertNotIn("pw", json.dumps(a.messages))
@@ -558,7 +578,7 @@ class GeminiTest(Isolated):
         data = {**BASE, "swap_gb": 16.0}
         client, _ = self.serve(reply(call("install_os", data)), reply({"text": "ok"}))
         a = self.agent(client, FakeUI(True, "p", "p"))
-        a.ask("go")
+        a.ask("go, user zen")
         self.assertTrue(self.results(a)[0]["installed"], self.results(a))
 
     def test_garbled_answers_are_retried(self):

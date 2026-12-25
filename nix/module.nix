@@ -7,6 +7,8 @@ let
   package = pkgs.callPackage ./package.nix { };
 in
 {
+  imports = [ ./desktop.nix ];
+
   options.programs.aimode = {
     enable = lib.mkEnableOption "aimode, which controls this computer by asking";
     live = lib.mkOption {

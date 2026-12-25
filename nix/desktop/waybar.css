@@ -1,0 +1,25 @@
+* { font-family: "Inter", "JetBrainsMono Nerd Font"; font-size: 13px; font-weight: 500; min-height: 0; border: none; box-shadow: none; }
+
+window#waybar { background: transparent; color: #e6edf3; }
+window#waybar.top { background: rgba(9, 14, 24, 0.82); }
+
+#custom-name { font-weight: 700; color: #5eead4; padding: 0 14px; }
+#window { color: #8b98a9; }
+#clock { font-weight: 600; }
+#network, #wireplumber, #battery, #custom-power { padding: 0 11px; color: #c5d0dc; }
+#custom-power { padding-right: 16px; }
+#custom-name:hover, #network:hover, #wireplumber:hover, #custom-power:hover { color: #ffffff; }
+
+window#waybar.dock .modules-center {
+  background: rgba(9, 14, 24, 0.86); border: 1px solid rgba(255, 255, 255, 0.10); border-radius: 18px; padding: 5px 8px;
+}
+#custom-ask, #custom-terminal, #custom-files, #custom-apps {
+  font-family: "JetBrainsMono Nerd Font"; font-size: 24px; color: #c5d0dc; padding: 4px 14px; margin: 0 2px; border-radius: 12px;
+}
+#custom-ask { color: #5eead4; }
+#custom-ask:hover, #custom-terminal:hover, #custom-files:hover, #custom-apps:hover, #taskbar button:hover { background: rgba(255, 255, 255, 0.10); }
+#taskbar button { padding: 4px 10px; margin: 0 2px; border-radius: 12px; background: transparent; }
+#taskbar button.active { background: rgba(94, 234, 212, 0.16); }
+
+tooltip { background: #0f1726; border: 1px solid rgba(255, 255, 255, 0.12); border-radius: 10px; }
+tooltip label { color: #e6edf3; }

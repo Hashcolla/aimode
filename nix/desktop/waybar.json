@@ -1,0 +1,27 @@
+[
+  {
+    "name": "top", "layer": "top", "position": "top", "height": 34,
+    "modules-left": ["custom/name", "hyprland/window"],
+    "modules-center": ["clock"],
+    "modules-right": ["network", "wireplumber", "battery", "custom/power"],
+    "custom/name": { "format": "AI OS", "tooltip-format": "Find and open apps", "on-click": "aimode-desktop apps" },
+    "hyprland/window": { "format": "{title}", "max-length": 48 },
+    "clock": { "format": "{:%a %d %b   %H:%M}", "tooltip-format": "{calendar}" },
+    "network": {
+      "format-wifi": "󰤨  {essid}", "format-ethernet": "󰈀  Wired", "format-disconnected": "󰤭  Offline",
+      "tooltip-format": "{ifname}: {ipaddr}", "on-click": "aimode-desktop network"
+    },
+    "wireplumber": { "format": "󰕾  {volume}%", "format-muted": "󰝟  Muted", "on-click": "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle" },
+    "battery": { "format": "󰁹  {capacity}%", "format-charging": "󰂄  {capacity}%" },
+    "custom/power": { "format": "󰐥", "tooltip-format": "Sign out, restart or shut down", "on-click": "aimode-desktop power" }
+  },
+  {
+    "name": "dock", "layer": "top", "position": "bottom", "height": 56, "margin-bottom": 10, "width": 10,
+    "modules-center": ["custom/ask", "custom/terminal", "custom/files", "custom/apps", "wlr/taskbar"],
+    "custom/ask": { "format": "󰚩", "tooltip-format": "Ask aimode  (Alt+A)", "on-click": "aimode-desktop ask" },
+    "custom/terminal": { "format": "󰆍", "tooltip-format": "Terminal  (Alt+Enter)", "on-click": "aimode-desktop terminal" },
+    "custom/files": { "format": "󰉋", "tooltip-format": "Files", "on-click": "aimode-desktop files" },
+    "custom/apps": { "format": "󰀻", "tooltip-format": "All apps  (Alt+Space)", "on-click": "aimode-desktop apps" },
+    "wlr/taskbar": { "format": "{icon}", "icon-size": 26, "ignore-list": ["aimode"], "tooltip-format": "{title}", "on-click": "activate", "on-click-middle": "close" }
+  }
+]
