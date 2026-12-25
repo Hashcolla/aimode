@@ -55,7 +55,11 @@ in
     };
     environment.etc = lib.genAttrs [ "xdg/gtk-3.0/settings.ini" "xdg/gtk-4.0/settings.ini" ] (_: {
       text = "[Settings]\ngtk-application-prefer-dark-theme=1\ngtk-icon-theme-name=Papirus-Dark\ngtk-font-name=Inter 11\n";
-    }) // { "aimode/desktop".source = files; };
+    }) // {
+      "aimode/desktop".source = files;
+      # So that a terminal looks the same however it is opened.
+      "xdg/foot/foot.ini".source = "${files}/foot.ini";
+    };
 
     # For volume control now, and voice later.
     services.pipewire = { enable = lib.mkDefault true; alsa.enable = lib.mkDefault true; pulse.enable = lib.mkDefault true; };

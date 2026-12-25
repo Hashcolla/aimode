@@ -5,7 +5,7 @@ import platform
 import re
 import traceback
 
-from . import installer, realdisk, setup, state, system
+from . import installer, realdisk, reminders, setup, state, system
 from .agent import Agent
 from .provider import DEFAULT_MODEL, ProviderError
 from .ui import Cancelled, ShellUI
@@ -15,6 +15,8 @@ NAME = "AI OS"
 HELP = """Just say what you want, for example:
 - what's in my computer?
 - install node and docker
+- open firefox
+- wake me at 7
 - take the rest of the space and install the os
 
 A few words work without the AI:
@@ -82,7 +84,10 @@ def main(argv=None):
     p.add_argument("--model", help=f"use this Gemini API model (suggested: {DEFAULT_MODEL})")
     p.add_argument("--reset", action="store_true", help="forget the saved keyboard, model and AI key, then start fresh")
     p.add_argument("--log", action="store_true", help="watch errors and technical details live (Ctrl+C to leave)")
+    p.add_argument("--ring", type=int, help=argparse.SUPPRESS)  # what an alarm's timer runs
     args = p.parse_args(argv)
+    if args.ring is not None:
+        return reminders.ring(args.ring)
     if args.log:
         state.debug("log opened")
         print(f"Watching {state.debug_path()} (Ctrl+C to leave)\n", flush=True)

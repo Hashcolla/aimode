@@ -1,5 +1,6 @@
 """Run with: python3 -m unittest discover tests"""
 import contextlib
+import datetime
 import http.server
 import io
 import json
@@ -14,7 +15,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from aimode_app import cli, installer, progress, provider, realdisk, setup, state, system  # noqa: E402
+from aimode_app import apps, cli, installer, progress, provider, realdisk, reminders, setup, state, system  # noqa: E402
 from aimode_app.agent import Agent, run  # noqa: E402
 from aimode_app.installer import PlanError, make_plan, make_request, nix_config, repart_files  # noqa: E402
 from aimode_app.policy import Level, classify  # noqa: E402
@@ -74,6 +75,10 @@ class Isolated(unittest.TestCase):
         env_file.start()
         self.addCleanup(env_file.stop)
         self.addCleanup(patch.stop)
+        self.session = {}  # as in a text console, whatever the computer that runs the tests has
+        desktop = mock.patch("aimode_app.apps.session", lambda: self.session)
+        desktop.start()
+        self.addCleanup(desktop.stop)
         sleep = mock.patch("time.sleep")
         sleep.start()
         self.addCleanup(sleep.stop)
@@ -129,6 +134,108 @@ class PolicyTest(unittest.TestCase):
 
     def test_dd_to_null_is_not_blocked(self):
         self.check(Level.CHANGE, "dd if=file of=/dev/null", "ls /nope > /dev/null")
+
+
+class AppsTest(Isolated):
+    def setUp(self):
+        super().setUp()
+        self.session.update(WAYLAND_DISPLAY="wayland-9", XDG_CURRENT_DESKTOP="ubuntu:GNOME")
+        menu, self.bin = self.dir / "data/applications", self.dir / "bin"
+        menu.mkdir(parents=True)
+        self.bin.mkdir()
+        # An app that stays open for a while, one that hands over to an open copy, and one that crashes.
+        for name, body in (("stays", "exec sleep 5"), ("hands-over", "exit 0"), ("crashes", "echo no display >&2; exit 3")):
+            (self.bin / name).write_text(f"#!/bin/sh\n{body}\n")
+            (self.bin / name).chmod(0o755)
+        (menu / "org.x.Clocks.desktop").write_text(f"[Desktop Entry]\nName=Clocks\nExec={self.bin}/hands-over %U\n")
+        env = mock.patch.dict(os.environ, {"PATH": f"{self.bin}:{os.environ['PATH']}", "XDG_DATA_DIRS": str(self.dir / "data")})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def do(self, name, answers=(), **data):
+        self.ui = FakeUI(*answers)
+        a = self.agent(ScriptedAI([(name, data)], "ok"), self.ui, real=True)
+        a.ask("go")
+        return self.results(a)[0]
+
+    def test_find(self):
+        self.assertEqual(apps.find("stays"), [str(self.bin / "stays")])
+        for name in ("Clocks", "clocks", "org.x.Clocks", "cloc"):
+            self.assertEqual(apps.find(name), [f"{self.bin}/hands-over"])
+        with self.assertRaisesRegex(apps.AppError, "isn't installed. Similar.*clocks"):
+            apps.find("clockz")
+
+    def test_open_tells_the_truth(self):
+        with mock.patch("aimode_app.apps.launch.__defaults__", (0.5, 0.5)):
+            self.assertTrue(self.do("open_app", app="hands-over")["opened"])
+            self.assertIn("isn't installed", self.do("open_app", app="no-such-app")["error"])
+            self.assertIn("no display", self.do("open_app", app="crashes")["error"])
+            self.assertNotIn("Opened crashes", self.ui.seen)
+            self.session.clear()
+            self.assertIn("text console", self.do("open_app", app="stays")["error"])
+
+    def test_close_finds_the_app_and_not_what_mentions_it(self):
+        shutil.copy(shutil.which("sleep"), self.bin / ".player-wrapped")
+        app = subprocess.Popen([str(self.bin / ".player-wrapped"), "20"])
+        other = subprocess.Popen(["sh", "-c", "sleep 20; : player"])  # pkill -f player would have stopped this too
+        for p in (app, other):
+            self.addCleanup(p.wait)
+            self.addCleanup(p.kill)
+        self.assertEqual(apps.running("player"), [app.pid])
+        self.assertFalse(self.do("close_app", app="no-such-app")["closed"])
+
+    def test_opening_is_not_a_way_around_the_rules(self):
+        with mock.patch("aimode_app.apps.launch") as launch, mock.patch("aimode_app.agent.run") as ran, \
+                mock.patch("aimode_app.apps.find", lambda app: [app]):
+            self.assertTrue(self.do("open_app", [False], app="rm", arguments=["x"])["declined"])
+            self.assertTrue(self.do("open_app", [False], app="bash", arguments=["-c", "rm x"])["declined"])
+            self.assertIn("Not allowed", self.do("open_app", app="wipefs", arguments=["x"])["error"])
+            self.assertIn("plain nixpkgs name", self.do("open_app", app="zzz", package="github:x/y")["error"])
+        launch.assert_not_called()
+        ran.assert_not_called()
+
+    def test_commands_that_only_look_like_success_are_sent_back(self):
+        with mock.patch("aimode_app.agent.run", return_value=(0, "")) as ran:
+            for c in ("vlc &", "nohup vlc", 'nix-shell -p foot --run "foot &"', "pkill -f vlc", "echo 'Alarm set for 20:00'"):
+                with self.subTest(c):
+                    self.assertIn("Nothing was run", self.do("run_commands", summary="s", commands=[c])["error"])
+            ran.assert_not_called()
+            for c in ("true && true", "echo hi > /dev/null", "ls /nope 2>&1 | cat"):
+                with self.subTest(c):
+                    self.assertIn("ran", self.do("run_commands", summary="s", commands=[c]))
+
+    def test_the_ai_hears_which_desktop_it_is_on(self):
+        a = self.agent(None, FakeUI())
+        self.assertIn("The desktop is GNOME", a._instructions())
+        self.session["XDG_CURRENT_DESKTOP"] = "Hyprland"
+        self.assertIn('hl.dsp.focus({ window = "class:^vlc$" })', a._instructions())
+        self.session["XDG_CURRENT_DESKTOP"] = "XFCE"
+        self.assertIn("The desktop is XFCE", a._instructions())
+
+
+class ReminderTest(Isolated):
+    NOW = datetime.datetime(2026, 12, 25, 17, 11)
+
+    def test_when(self):
+        self.assertEqual(reminders.when("2026-12-25 20:00", now=self.NOW).hour, 20)
+        self.assertEqual(reminders.when(minutes=5, now=self.NOW).minute, 16)
+        for at, minutes in (("2026-12-25 17:00", None), ("20:00", None), (None, None), ("2026-12-25 20:00", 5), (None, -1), (None, "5")):
+            with self.subTest(at=at, minutes=minutes), self.assertRaises(reminders.ReminderError):
+                reminders.when(at, minutes, self.NOW)
+
+    def test_only_an_active_timer_counts_as_set(self):
+        def systemctl(answer):
+            return mock.patch("aimode_app.reminders._systemctl", lambda *a: subprocess.CompletedProcess(
+                a, 0, answer if a[0] == "is-active" else "", "broken"))
+        with systemctl("inactive\n"), self.assertRaisesRegex(reminders.ReminderError, "broken"):
+            reminders.add("tea", minutes=5)
+        self.assertEqual(reminders.everything(), [])
+        with systemctl("active\n"):
+            self.assertEqual(reminders.add("tea\nExecStart=x", minutes=5)["id"], 1)
+            self.assertEqual([r["text"] for r in reminders.everything()], ["tea ExecStart=x"])
+            self.assertNotIn("tea", (self.dir / "c/systemd/user/aimode-reminder-1.service").read_text())
+            self.assertTrue(reminders.remove(1))
+            self.assertFalse(reminders.remove(1))
 
 
 class ProgressTest(Isolated):

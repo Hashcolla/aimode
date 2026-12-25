@@ -37,6 +37,7 @@ _LABELS = [
     ("systemctl", r"\breboot\b", "Restarting", "Restarting"),
     ("systemctl", r"\b(poweroff|halt|suspend|hibernate)\b", "Shutting down", "Shutting down"),
     ("ssh", None, "Working on another computer", "Worked on another computer"),
+    ("pkill kill", None, "Stopping a program", "Stopped a program"),
     ("ffmpeg ffprobe convert magick sox gs pandoc libreoffice", None, "Processing", "Processed"),
     ("make cmake gcc g++ cargo go npm ninja docker", r"\b(make|gcc|g\+\+|ninja|build)\b", "Building", "Built"),
     ("systemctl", r"\b(start|stop|restart|reload|enable|disable)\b", "Changing a service", "Changed a service"),
