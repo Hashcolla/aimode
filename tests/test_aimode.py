@@ -251,7 +251,7 @@ class AgentTest(Isolated):
         r = self.agent(None, ui)._tool_install_form()
         self.assertTrue(r["installed"])
         text = (Path(r["files"]) / "configuration.nix").read_text()
-        self.assertIn("programs.hyprland.enable", text)
+        self.assertIn("programs.aimode.desktop.enable = true;", text)
         self.assertIn("users.users.zen", text)
 
     def test_background_program_does_not_hang(self):

@@ -32,6 +32,27 @@ use UEFI. On a real PC, write the image to a USB stick and turn off Secure Boot.
 To paste your API key from another computer, use SSH: run `passwd` to set a password, find the address with `ip -br a`, connect
 with `ssh nixos@ADDRESS` and run `aimode` there.
 
+### The desktop
+
+Choose Hyprland in the installer, or add this to `/etc/nixos/configuration.nix`, run `sudo nixos-rebuild switch` and restart:
+
+    programs.aimode.desktop.enable = true;
+
+You sign in on a text screen, and aimode opens. The dock has aimode, a terminal, your files and all apps. The top bar has the
+network, the volume and a power menu. The shortcuts:
+
+| Keys | What they do |
+|---|---|
+| Alt+Enter | Terminal |
+| Alt+A | aimode |
+| Alt+Space | All apps |
+| Alt+F4 or Super+Q | Close the window |
+| Super+arrows, Super+1 to 9 | Move between windows and workspaces |
+
+Alt is Option on a Mac keyboard. Super is Command or the Windows key, and a virtual machine may not pass it on. The
+desktop's own files are in `nix/desktop/`. Put your changes in `~/.config/hypr/custom.lua`, which is loaded last; your
+`~/.config/hypr/hyprland.lua` isn't used.
+
 ### What the installer does
 
 - It can erase a whole disk, or use only the free space next to Windows. Windows' own partition isn't touched. Its small
@@ -152,6 +173,7 @@ root helper.
     aimode_app/ui.py          shell interface (a graphical one can replace this class)
     aimode_app/state.py       settings and activity log
     nix/                      the NixOS module, the live image and the package
+    nix/desktop/              how the desktop looks, and its shortcuts
 
 Settings are in `~/.config/aimode/`, and the logs are in `~/.local/state/aimode/`.
 

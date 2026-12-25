@@ -6,6 +6,8 @@ let
     fileset = lib.fileset.unions [
       ../aimode
       (lib.fileset.fileFilter (f: f.hasExt "py") ../aimode_app)
+      ./desktop
+      ./desktop.nix
       ./module.nix
       ./package.nix
     ];

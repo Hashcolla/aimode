@@ -250,7 +250,7 @@ def nix_config(plan):
             f"    extraGroups = [ {groups} ];",
             f'    hashedPasswordFile = "/etc/aios/{r.username}.passwd";', "  };", ""]
     out += {"none": [],
-            "hyprland": ["  programs.hyprland.enable = true;"],
+            "hyprland": ["  programs.aimode.desktop.enable = true;  # The AI OS desktop, built on Hyprland"],
             "gnome": ["  services.displayManager.gdm.enable = true;",
                       "  services.desktopManager.gnome.enable = true;"],
             "kde": ["  services.displayManager.sddm.enable = true;",
@@ -260,9 +260,8 @@ def nix_config(plan):
         out.append("  virtualisation.docker.enable = true;")
     if r.allow_unfree:
         out.append("  nixpkgs.config.allowUnfree = true;")
-    packages = r.packages + (["kitty"] if r.desktop == "hyprland" and "kitty" not in r.packages else [])
-    if packages:
-        out.append(f"  environment.systemPackages = with pkgs; [ {' '.join(packages)} ];")
+    if r.packages:
+        out.append(f"  environment.systemPackages = with pkgs; [ {' '.join(r.packages)} ];")
     out += ["", "  # The release this was first installed with. Don't change it when upgrading.",
             f'  system.stateVersion = "{plan.release}";', "}", ""]
     return "\n".join(out)
@@ -364,7 +363,7 @@ def form(ui, disks, keyboard, release="26.11"):
     ask("timezone", "Time zone", local_timezone())
     ask("locale", "Language", "en_US.UTF-8")
     _, label = ui.choose("Which desktop?", [
-        ("None", "Text only. You can add one later by asking."), ("Hyprland", "Fast, keyboard-driven tiling windows."),
+        ("None", "Text only. You can add one later by asking."), ("Hyprland", "The AI OS desktop: a dock, an app launcher and aimode open at the start."),
         ("GNOME", "Simple and polished."), ("KDE", "Familiar if you come from Windows.")], allow_text=False)
     data["desktop"] = label.lower()
     return make_plan(make_request(data), disks, release)

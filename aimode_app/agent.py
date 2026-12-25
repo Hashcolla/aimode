@@ -44,6 +44,12 @@ run_commands call: copy it to configuration.nix.bak, make the smallest edit that
 "sudo nixos-rebuild dry-build", then apply it with "sudo nixos-rebuild switch". Use an option when there is one, such \
 as virtualisation.docker.enable, otherwise add to environment.systemPackages. If the check fails, restore the copy.
 - To try something once, use "nix-shell -p NAME --run COMMAND".
+- If they ask for a desktop, a graphical interface or Hyprland on an installed AI OS, set \
+"programs.aimode.desktop.enable = true;". It is the AI OS desktop: Hyprland with a dock, an app launcher and a \
+sign-in screen. Never set up Hyprland, waybar or another sign-in screen by hand for this, and remove earlier attempts \
+from configuration.nix. It starts after a restart. Shortcuts: Alt+Enter terminal, Alt+A aimode, Alt+Space apps. Their \
+own Hyprland settings go in ~/.config/hypr/custom.lua, which uses Lua, such as hl.bind(...). If it says that the option \
+doesn't exist, /etc/nixos/aimode is an older version: say so. GNOME and KDE have their own NixOS options.
 - If a change breaks something, "sudo nixos-rebuild switch --rollback" goes back.
 
 INSTALLING THIS OS

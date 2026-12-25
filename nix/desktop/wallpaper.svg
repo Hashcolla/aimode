@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 2560 1600" width="2560" height="1600">
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="0.35" y2="1">
+      <stop offset="0" stop-color="#0a1220"/><stop offset="0.55" stop-color="#0d2233"/><stop offset="1" stop-color="#0f3a45"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0.78" cy="0.9" r="0.75">
+      <stop offset="0" stop-color="#3fd6c0" stop-opacity="0.42"/><stop offset="0.5" stop-color="#1d7f92" stop-opacity="0.16"/>
+      <stop offset="1" stop-color="#0a1220" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="a" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#1b5c70"/><stop offset="1" stop-color="#0d2a3a"/></linearGradient>
+    <linearGradient id="b" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#164558"/><stop offset="1" stop-color="#0a1c2a"/></linearGradient>
+    <linearGradient id="c" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#0f2f40"/><stop offset="1" stop-color="#081320"/></linearGradient>
+  </defs>
+  <rect width="2560" height="1600" fill="url(#sky)"/>
+  <rect width="2560" height="1600" fill="url(#glow)"/>
+  <path d="M0 1130C420 960 760 1190 1200 1060S2040 760 2560 900V1600H0Z" fill="url(#a)" opacity="0.55"/>
+  <path d="M0 1290C500 1120 880 1360 1380 1230S2160 1010 2560 1100V1600H0Z" fill="url(#b)" opacity="0.8"/>
+  <path d="M0 1440C560 1320 1000 1500 1520 1400S2260 1260 2560 1310V1600H0Z" fill="url(#c)"/>
+</svg>
