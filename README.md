@@ -55,13 +55,21 @@ desktop's own files are in `nix/desktop/`. Put your changes in `~/.config/hypr/c
 
 ### What the installer does
 
-- It can erase a whole disk, or use only the free space next to Windows. Windows' own partition isn't touched. Its small
-  startup partition gets our boot menu next to Windows' files. **Back up first**: this is new and has only been tested in
+- It installs in one of four ways:
+  - **Free space**: uses only space that belongs to no partition.
+  - **Shrink**: takes unused space from a Windows (NTFS) partition and keeps its files.
+  - **Replace**: deletes one partition that you choose and uses its space.
+  - **Whole disk**: erases everything on the disk.
+- In the first three, the other partitions stay as they are, except that the small startup partition gets our boot menu next
+  to the files of Windows or macOS. **Back up first**: this is new and has only been tested in
   virtual machines.
-- If an install into free space fails, it removes the partitions it added, so you can try again.
-- It needs UEFI and internet. It refuses to install next to another Linux.
-- `aimode_app/realdisk.py` holds the fixed steps. The AI fills in a request, and you confirm the final plan. To erase a disk you
-  have to type its name.
+- Before it shrinks or deletes a partition, it shows what is in it, tries the change on a copy of the partition table and asks
+  you. It won't shrink a partition while Windows is asleep (Fast Startup counts as asleep) or wants to check it for errors.
+- If an install fails, it removes the partitions it added, so you can try again. A partition that was shrunk stays shrunk, and
+  a deleted one stays deleted.
+- It needs UEFI and internet. It refuses to install next to another Linux, unless that is the partition it replaces.
+- `aimode_app/realdisk.py` holds the fixed steps. The AI fills in a request, and you confirm the final plan. To erase a disk
+  or delete a partition you have to type its name.
 - The new system's settings are in `/etc/nixos/configuration.nix`, and aimode itself is in `/etc/nixos/aimode`.
 
 ## Run it from a clone
@@ -152,7 +160,7 @@ API key and your conversation are not written to it, but read it before you shar
 |---|---|---|
 | Ordinary | reading, copying and editing files, settings, media, NixOS changes, installing apps from NixOS | Runs right away |
 | Sensitive | deleting, moving, downloading, sending files, `git push`, private keys, users and passwords, restarting | Its own yes every time |
-| Blocked | formatting a disk, deleting the home folder | Refused |
+| Blocked | formatting a disk, changing partitions outside the installer, deleting the home folder | Refused |
 
 While it works, you see what it's doing, such as `Copying photos... ██████░░░░ 62% 0:14`. The percentage appears when the
 program reports one, or when aimode can work it out. To see the exact commands that ran, type `log`.

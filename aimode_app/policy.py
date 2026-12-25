@@ -44,8 +44,8 @@ _READABLE = {"/etc/os-release", "/etc/hostname", "/etc/timezone", "/proc/cpuinfo
 _SHELL_SYNTAX = re.compile(r"[;&|<>`$(){}\[\]*?!\n\\]")
 
 _BLOCKED = [
-    (r"\b(mkfs(\.\w+)?|mkswap|wipefs|blkdiscard|fdisk|sfdisk|cfdisk|gdisk|sgdisk|parted|"
-     r"cryptsetup|pvcreate|vgcreate|lvcreate|systemd-repart|disko(-install)?|nixos-install)\b",
+    (r"\b(mkfs(\.\w+)?|mkntfs|mke2fs|mkdosfs|mkswap|wipefs|blkdiscard|fdisk|sfdisk|cfdisk|gdisk|sgdisk|parted|"
+     r"ntfsresize|ntfsclone|ntfsfix|resize2fs|resizepart|growpart|cryptsetup|(pv|vg|lv)(create|remove|resize|reduce|extend)|systemd-repart|disko(-install)?|nixos-install)\b",
      "changes disks, which only the installer may do"),
     (r"\bdd\b[^\n]*\bof=\s*['\"]?/dev/(?!null\b)", "writes directly to a device"),
     (r"(>|\btee\b[^\n|;]*)\s*['\"]?/dev/(sd|nvme|vd|hd|mmcblk|mapper|disk)", "writes directly to a disk"),
@@ -110,6 +110,16 @@ _DANGER = [
      "touches private keys, passwords or history"),
     (r"/etc/nixos/aimode(?![\w.]|/nix/module\.nix)", "touches aimode's own files"),
 ]
+# These forms of the disk tools only show something. Each must be the whole command, up to the next one in the line.
+_DISK = r"(?:\s+['\"]?/dev/[\w/-]+['\"]?)"
+_ONLY_LOOKS = re.compile(
+    r"(?<![\w./-])(?:"
+    rf"parted(?:\s+(?:-s|-m|--script|--machine))*{_DISK}(?:\s+unit\s+\w+)?\s+print(?:\s+free)?"
+    r"|parted(?:\s+(?:-s|-m|--script|--machine))*\s+(?:-l|--list)"
+    rf"|s?fdisk\s+(?:-l|--list|-d|--dump|-J|--json|-F|--list-free){_DISK}*"
+    rf"|sgdisk\s+(?:-p|--print|-i\s*\d+){_DISK}"
+    rf"|ntfsresize(?:\s+(?:-i|--info|-f|--force|-P|--no-progress-bar))*\s+(?:-i|--info)(?:\s+(?:-f|--force|-P|--no-progress-bar))*{_DISK}"
+    r")(?=\s*(?:$|[;&|\n)]|\d?>))")
 _BLOCKED = [(re.compile(p), why) for p, why in _BLOCKED]
 _DANGER = [(p if callable(p) else re.compile(p, re.S).search, why) for p, why in _DANGER]
 
@@ -170,8 +180,9 @@ def classify(command):
         return Level.BLOCKED, "would delete a whole home or system folder"
     if safe_argv(command):
         return Level.SAFE, "only reads"
+    looking = _ONLY_LOOKS.sub("true", command)
     for pattern, why in _BLOCKED:
-        if pattern.search(command):
+        if pattern.search(looking):
             return Level.BLOCKED, why
     command = without_settings_text(command)
     for found, why in _DANGER:

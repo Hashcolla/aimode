@@ -6,6 +6,7 @@ import io
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -21,6 +22,7 @@ from aimode_app.installer import PlanError, make_plan, make_request, nix_config,
 from aimode_app.policy import Level, classify  # noqa: E402
 from aimode_app.ui import Cancelled, ShellUI, clean  # noqa: E402
 
+GIB = 1024 ** 3
 BASE = {"disk": "nvme0n1", "mode": "free_space", "username": "zen", "timezone": "Asia/Colombo"}
 
 
@@ -131,6 +133,16 @@ class PolicyTest(unittest.TestCase):
                    "/bin/rm -rf ~", "mkfs.ext4 /dev/sda", "sudo wipefs -a /dev/sda", "dd if=x of=/dev/nvme0n1", "echo x > /dev/sda",
                    "echo x | sudo tee /dev/sda", "cat ~/.config/aimode/config.json", "cat /proc/1/environ",
                    "sudo nixos-install", "rm -rf ${HOME}", "rm -rf ~/.")
+
+    def test_partitions_can_be_shown_but_not_changed(self):
+        self.check(Level.CHANGE, "sudo parted /dev/nvme0n1 unit s print", "sudo sfdisk -d /dev/nvme0n1", "sudo parted /dev/sda unit GiB print free",
+                   "parted -l", "sudo parted -s /dev/sda print 2>/dev/null", "sudo fdisk -l", "fdisk -l /dev/sda | grep sda1", "sgdisk -p /dev/sda",
+                   "sudo ntfsresize --info --force /dev/nvme0n1p6", "ntfsresize -i /dev/sda1; lsblk -f")
+        self.check(Level.BLOCKED, "sudo ntfsresize -s 40G /dev/nvme0n1p6", "echo y | sudo ntfsresize --force --size 40000M /dev/sda1",
+                   "sudo ntfsresize /dev/sda1", "ntfsresize --info -s 4G /dev/sda1", "sudo parted /dev/sda rm 6", "parted /dev/sda print rm 6",
+                   "parted /dev/sda unit s print free rm 6", "parted /dev/sda print; parted /dev/sda rm 6", "sfdisk /dev/sda < x",
+                   "sfdisk -d /dev/sda | sfdisk /dev/sdb", "sfdisk --delete /dev/sda 6", "fdisk /dev/sda", "sgdisk -p -d 6 /dev/sda", "sudo resize2fs /dev/sda1 10G",
+                   "sfdisk -d /dev/sda > /dev/sdb", "mkntfs /dev/sda1", "lvremove x", "parted /dev/sda resizepart 6 40GB")
 
     def test_dd_to_null_is_not_blocked(self):
         self.check(Level.CHANGE, "dd if=file of=/dev/null", "ls /nope > /dev/null")
@@ -307,9 +319,35 @@ class InstallerTest(unittest.TestCase):
         p = self.plan(swap_gb=0)
         self.assertNotIn("swapDevices", nix_config(p))
 
-    def test_full_disk_explains_how_to_shrink_windows(self):
-        with self.assertRaisesRegex(PlanError, "Shrink Volume"):
+    def test_full_disk_explains_how_to_make_room(self):
+        with self.assertRaisesRegex(PlanError, r"3 \(Windows, 511 GB\).*mode shrink.*mode replace.*Let the user choose"):
             self.plan("full")
+
+    def test_shrinking_takes_only_unused_space(self):
+        p = self.plan("full", mode="shrink", partition=3)
+        self.assertEqual(p.keep // GIB, 511 - 186 - 1)
+        self.assertEqual(sum(size for *_, size, _ in p.new), 186)
+        self.assertRegex(installer.summary(p), r"3 +511 GB +Windows +SHRUNK to 325.0 GB, its files are kept")
+        self.assertIn("1      0.1 GB  Windows startup files        kept", installer.summary(p))
+        self.assertTrue(p.keeps_esp)
+        self.assertEqual(self.plan("full", mode="shrink", partition=3, take_gb=60).new[-1][2], 51)
+
+    def test_replacing_one_partition(self):
+        p = self.plan("full", mode="replace", partition=3)
+        self.assertRegex(installer.summary(p), "3 .*DELETED with everything in it")
+        self.assertNotIn("nothing, only free space", installer.summary(p))
+        self.assertTrue(self.plan("linux", mode="replace", partition=2).keeps_esp)  # the other Linux makes way
+
+    def test_partitions_that_can_not_give_space(self):
+        for kw, why in (({"mode": "replace", "partition": 1}, "has to stay"), ({"mode": "shrink", "partition": 2}, "can't be shrunk"),
+                        ({"mode": "shrink", "partition": 9}, "no partition 9.*3 .Windows, 511"), ({"mode": "shrink"}, "partition number"),
+                        ({"partition": 3}, "partition number"), ({"mode": "whole_disk", "partition": 3}, "partition number"),
+                        ({"mode": "shrink", "partition": 3, "take_gb": 400}, "at most 373 GB"),
+                        ({"mode": "shrink", "partition": 3, "root_gb": 400}, "can only give 373 GB"),
+                        ({"mode": "replace", "partition": 3, "take_gb": 30}, "only for shrink"),
+                        ({"mode": "replace", "partition": 2}, "needs at least")):
+            with self.subTest(kw), self.assertRaisesRegex(PlanError, why):
+                self.plan("full", **kw)
 
     def test_refuses_next_to_another_linux(self):
         with self.assertRaisesRegex(PlanError, "another Linux"):
@@ -329,9 +367,9 @@ class InstallerTest(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("nix-instantiate"), "Nix not installed")
     def test_config_is_valid_nix_syntax(self):
-        for mode in ("free_space", "whole_disk"):
+        for mode in ({"mode": "free_space"}, {"mode": "whole_disk"}, {"mode": "replace", "partition": 3}):
             for desktop in installer.DESKTOPS:
-                text = nix_config(self.plan(mode=mode, desktop=desktop, docker=True, allow_unfree=True,
+                text = nix_config(self.plan(**mode, desktop=desktop, docker=True, allow_unfree=True,
                                             packages=["nodejs", "python3Packages.numpy"]))
                 r = subprocess.run(["nix-instantiate", "--parse", "-"], input=text, capture_output=True, text=True)
                 self.assertEqual(r.returncode, 0, r.stderr + text)
@@ -431,6 +469,33 @@ class AgentTest(Isolated):
         self.assertNotIn("pw", json.dumps(a.messages))
         self.assertTrue((Path(self.results(a)[0]["files"]) / "configuration.nix").exists())
 
+    def test_deleting_a_partition_needs_its_name(self):
+        data = {**BASE, "mode": "replace", "partition": 3}
+        for typed, ok in (("yes", False), ("nvme0n1", False), ("nvme0n1p3", True)):
+            ui = FakeUI(typed, *(["pw", "pw"] if ok else []))
+            a = self.agent(ScriptedAI([("install_os", data)], "ok"), ui, disks="full")
+            a.ask("go, user zen")
+            self.assertEqual(self.results(a)[0]["installed"], ok)
+            shown = "\n".join(ui.seen)
+            for text in ("holds Windows itself", "It holds: Program Files, Users, Windows", "Everything in nvme0n1p3 will be deleted"):
+                self.assertIn(text, shown)
+
+    def test_shrinking_asks_first(self):
+        for yes in (False, True):
+            ui = FakeUI(yes, *(["pw", "pw"] if yes else []))
+            a = self.agent(ScriptedAI([("install_os", {**BASE, "mode": "shrink", "partition": 3})], "ok"), ui, disks="full")
+            a.ask("go, user zen")
+            self.assertEqual(self.results(a)[0]["installed"], yes)
+            self.assertIn("Shrink nvme0n1p3 and install with this plan?", ui.seen)
+
+    def test_looking_in_a_partition(self):
+        a = self.agent(ScriptedAI([("look_in_partition", {"disk": "nvme0n1", "partition": n}) for n in (3, 1, 7)], "ok"), FakeUI(), disks="full")
+        a.ask("what is on it")
+        windows, startup, missing = self.results(a)
+        self.assertEqual((windows["used_gb"], windows["can_give_gb"], windows["holds_windows"]), (128, 373, True))
+        self.assertEqual((startup["can_give_gb"], startup["used_gb"]), (0, "unknown"))
+        self.assertIn("no partition 7", missing["error"])
+
     def test_the_user_picks_the_user_name(self):
         guess = [("install_os", {**BASE, "username": "nixos"})]
         ui = FakeUI("Bad Name", "zen", False)
@@ -450,6 +515,16 @@ class AgentTest(Isolated):
         text = (Path(r["files"]) / "configuration.nix").read_text()
         self.assertIn("programs.aimode.desktop.enable = true;", text)
         self.assertIn("users.users.zen", text)
+
+    def test_manual_form_makes_room(self):
+        for answers, mode in (((0, 0, "60"), "shrink"), ((1, 0), "replace")):
+            word = True if mode == "shrink" else "nvme0n1p3"
+            ui = FakeUI(*answers, 0, "zen", "", "Asia/Colombo", "", 0, word, "a", "a")
+            with mock.patch.object(installer, "make_plan", wraps=make_plan) as plans:
+                self.assertTrue(self.agent(None, ui, disks="full")._tool_install_form()["installed"])
+            request = plans.call_args.args[0]
+            self.assertEqual((request.mode, request.partition, request.take_gb), (mode, 3, 60 if mode == "shrink" else 0))
+            self.assertEqual(ui.answers, [])
 
     def test_background_program_does_not_hang(self):
         code, _ = run("sleep 30 & echo $!", Level.CHANGE, timeout=5)
@@ -503,9 +578,6 @@ class NixOSTest(Isolated):
             with mock.patch("aimode_app.agent.system_info", lambda: {"system": system}):
                 a.ask("install node and docker")
             self.assertIn(word, json.dumps(self.results(a)[1]["ran"]))
-
-
-GIB = 1024 ** 3
 
 
 def lsblk(name="sda", size=60, parts=(), **kw):
@@ -596,6 +668,86 @@ class RealDiskTest(Isolated):
                 self.assertIn("--dry-run=no", ran[1])
                 self.assertEqual(any("/mnt/efi" in c for c in ran), mode == "free_space" and bool(parts))
                 self.assertIn("umount -R /mnt", ran)
+
+    def test_partition_numbers_and_names_are_the_real_ones(self):
+        device = lsblk("nvme0n1", 480, [(0.001, 0.1, realdisk._ESP, "vfat"), (1, 185, BASIC, "ntfs"), (187, 44, BASIC, "ntfs"), (231.5, 248, realdisk._APFS, None)])
+        for part, number in zip(device["children"], (2, 3, 6, 7)):
+            part.update(partn=number, label="New Volume" if number == 6 else None)
+        disk, = self.disks(device)
+        self.assertEqual([(p.number, p.note) for p in disk.partitions],
+                         [(2, "Startup files"), (3, "Windows drive"), (6, 'Windows drive "New Volume"'), (7, "macOS")])
+        self.assertEqual((disk.systems, disk.device(6)), (["Windows", "macOS"], "nvme0n1p6"))
+        data = {**BASE, "partition": 6, "swap_gb": 0}
+        look = lambda *_: installer.Contents(0.1, 2, looked=True)
+        self.assertEqual(make_plan(make_request({**data, "mode": "replace"}), [disk], look=look).new[-1][2], 44)
+        plan = make_plan(make_request({**data, "mode": "shrink", "take_gb": 30}), [disk], look=look)
+        self.assertEqual((plan.new[-1][2], plan.keep % 1024 ** 2, plan.keep // GIB), (29, 0, 13))
+        plan = make_plan(make_request({**data, "mode": "shrink"}), [disk], look=look)
+        self.assertEqual(plan.new[-1][2], 39)  # half would be too tight for a system
+
+    def test_only_the_chosen_partition_is_touched(self):
+        disks = self.disks(lsblk(size=100, parts=[*WINDOWS, (59.6, 40, realdisk._APFS, "apfs")]))
+        for mode in ("replace", "shrink"):
+            for broken in (None, "copy", "real"):
+                with self.subTest(mode=mode, broken=broken):
+                    ran = []
+
+                    def fake(*argv, **kw):
+                        ran.append(" ".join(map(str, argv)))
+                        on_copy = "rehearsal.img" in ran[-1]
+                        if argv[0] == ("systemd-repart" if on_copy else "sfdisk") and broken == ("copy" if on_copy else "real"):
+                            raise realdisk.InstallError("it broke")
+                    data = {**BASE, "disk": "sda", "mode": mode, "partition": 2, "root_gb": 20, "swap_gb": 0}
+                    disks[0].partitions[1].size_gb, disks[0].partitions[1].length = 40.0, 40 * GIB
+                    plan = make_plan(make_request(data), disks, look=lambda *_: installer.Contents(1, 3, looked=True))
+                    with mock.patch.object(realdisk, "list_disks", return_value=disks), mock.patch.object(realdisk, "Runner") as runner, \
+                            mock.patch.object(realdisk, "_bring_settings"), mock.patch.object(realdisk, "_read", return_value=(0, b"label: gpt")):
+                        runner.return_value.side_effect = fake
+                        if broken:
+                            with self.assertRaisesRegex(realdisk.InstallError, "nothing was changed" if broken == "copy" else "broke"):
+                                realdisk.install(plan, "$y$x", FakeUI(), self.dir, self.live())
+                        else:
+                            realdisk.install(plan, "$y$x", FakeUI(), self.dir, self.live())
+                    changes = [c for c in ran if "rehearsal.img" not in c and c.startswith(("sfdisk", "ntfsresize"))]
+                    if broken == "copy":
+                        self.assertEqual(changes, [])
+                    elif mode == "replace":
+                        self.assertEqual(changes, ["sfdisk --delete /dev/sda 2"])
+                    else:
+                        size = f"--size {plan.keep} /dev/sda2"
+                        self.assertEqual(changes[:3], [f"ntfsresize --no-progress-bar --force --no-action {size}",
+                                                       f"ntfsresize --no-progress-bar --force {size}", "sfdisk --partno 2 /dev/sda"])
+                    self.assertEqual(any(c.startswith("mount") for c in ran), not broken)
+                    self.assertFalse((self.dir / "rehearsal.img").exists())
+                    self.assertTrue((self.dir / "partitions-before.txt").exists())
+
+    def test_looking_into_a_windows_partition(self):
+        disk, = self.disks(lsblk(parts=WINDOWS))
+        info = "Current volume size: {} bytes (x)\nCurrent device size: 21474836480 bytes (x)\nYou might resize at 5368709120 bytes or"
+        marked = "ERROR: Volume is scheduled for check.\nRun chkdsk /f and please try again, or see option -f."
+        cases = [("fine", (0, info.format(21474832896)), None, b"", ""), ("shrunk before", (1, marked), 9999999, b"", ""),
+                 ("marked by Windows", (1, marked), 21474832896, b"", "chkdsk"), ("asleep", (0, info.format(1)), None, b"hibr", "asleep"),
+                 ("damaged", (1, "ERROR: Cluster accounting failed."), None, b"", "Cluster accounting failed")]
+        for name, first, forced, sleep, why in cases:
+            def fake(*argv, **_):
+                if argv[0] == "ntfsls":
+                    return 0, b"Windows\nUsers\nSystem Volume Information\n"
+                if argv[0] == "ntfscat":
+                    return int(not sleep), sleep
+                code, text = (0, info.format(forced)) if "--force" in argv else first
+                return code, text.encode()
+            with self.subTest(name), mock.patch.object(realdisk, "_read", side_effect=fake):
+                inside = realdisk.look(disk, disk.partitions[1])
+                self.assertRegex(inside.why_not, why or "^$")
+                self.assertEqual((inside.smallest_gb, inside.paused), (0 if why else 6, name == "asleep"))
+                self.assertEqual((inside.items, inside.has_windows), (["Users", "Windows"], True))
+        self.assertIn("only Windows", realdisk.look(disk, disk.partitions[0]).why_not)
+
+    def test_nothing_interrupts_a_shrinking_partition(self):
+        before = signal.getsignal(signal.SIGINT)
+        with mock.patch("os.geteuid", return_value=0), realdisk._unstoppable():
+            self.assertEqual(realdisk.Runner(FakeUI())("sh", "-c", "kill -INT $$; kill -HUP $$; kill -INT $PPID; echo finished"), "finished")
+        self.assertIs(signal.getsignal(signal.SIGINT), before)
 
     def test_a_failed_step_unmounts_and_is_reported(self):
         disks = self.disks(lsblk())

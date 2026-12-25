@@ -1,4 +1,4 @@
-{ lib, runCommand, makeWrapper, python3, kbd, mkpasswd, pciutils, util-linux }:
+{ lib, runCommand, makeWrapper, python3, kbd, mkpasswd, ntfs3g, pciutils, util-linux }:
 
 let
   source = lib.fileset.toSource {
@@ -23,5 +23,5 @@ runCommand "aimode"
     mkdir -p $out/bin
     makeWrapper ${python3.interpreter} $out/bin/aimode \
       --add-flags "-B ${source}/aimode" \
-      --suffix PATH : ${lib.makeBinPath [ kbd mkpasswd pciutils util-linux ]}
+      --suffix PATH : ${lib.makeBinPath [ kbd mkpasswd ntfs3g pciutils util-linux ]}
   ''
