@@ -192,7 +192,10 @@ class ShellUI:
 
     def confirm(self, question):
         """Only an explicit yes counts. Pressing Enter means no."""
-        return self.read(f"{clean(question)} [y/N]: ").lower() in ("y", "yes")
+        *lines, last = clean(question).split("\n")
+        for line in lines:
+            print(self.paint(line, "yellow"))
+        return self.read(f"{last} [y/N]: ").lower() in ("y", "yes")
 
     def confirm_word(self, question, word):
         return self.read(f"{clean(question)}\nType {self.paint(clean(word), 'bold')} to continue: ") == word

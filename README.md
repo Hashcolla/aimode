@@ -69,7 +69,7 @@ desktop's own files are in `nix/desktop/`. Put your changes in `~/.config/hypr/c
     cd aimode
     ./aimode --demo     # offline, scripted AI, pretend Wi-Fi, no API key
     ./aimode            # real AI, practice mode (changes are shown, not run)
-    ./aimode --real     # commands you approve really run (installing stays simulated)
+    ./aimode --real     # commands really run (installing stays simulated)
 
 Get the newest version later with `git pull`.
 
@@ -113,7 +113,7 @@ Stop the server with Ctrl+C afterwards.
 ## Models
 
 After the key check, aimode lists the chat models your key can use and suggests `gemma-4-26b-a4b-it`. It remembers
-your choice. Type `model` to change it. Small models make more mistakes, so read plans before you approve them.
+your choice. Type `model` to change it. Small models make more mistakes, so read what it asks you to approve.
 
 With a free key, Google may use what you send to improve its products, and people there may read it. That includes
 what commands print. Don't point it at private files.
@@ -143,21 +143,26 @@ API key and your conversation are not written to it, but read it before you shar
 | API key check and AI | Real. Scripted in `--demo` |
 | Permission checks | Real |
 | Commands that only read | Really run |
-| Commands that change things | Run on AI OS or with `--real`, after your yes |
+| Commands that change things | Run on AI OS or with `--real`. Sensitive ones need your yes |
 | Disks and installing | Real on the AI OS live USB. Simulated everywhere else, with the planned files saved in `aimode-output/` |
 
-## Permission levels
+## What it asks before doing
 
 | Level | Example | What happens |
 |---|---|---|
-| Safe | `ls`, `df -h` | Runs without asking |
-| Change | installing a package, reading one of your files | One yes for the whole plan |
-| Danger | `rm`, `git push`, running a script from the internet | Its own yes every time |
+| Ordinary | reading, copying and editing files, settings, media, NixOS changes, installing apps from NixOS | Runs right away |
+| Sensitive | deleting, moving, downloading, sending files, `git push`, private keys, users and passwords, restarting | Its own yes every time |
 | Blocked | formatting a disk, deleting the home folder | Refused |
 
+While it works, you see what it's doing, such as `Copying photos... ██████░░░░ 62% 0:14`. The percentage appears when the
+program reports one, or when aimode can work it out. To see the exact commands that ran, type `log`.
+
+Reading a file sends it to the AI provider, and aimode doesn't ask first. It does ask for private keys, saved passwords and
+`.env` files.
+
 `aimode_app/policy.py` decides this, not the AI. It recognises commands by pattern, so it is not a
-sandbox: read what you approve. The next version should run the AI as a separate user with a small
-root helper.
+sandbox: it catches what an AI would normally write, not a command or a script made to get around it. The next version should
+run the AI as a separate user with a small root helper.
 
 ## Files
 
@@ -165,7 +170,8 @@ root helper.
     aimode_app/cli.py         start-up, welcome message, main loop
     aimode_app/setup.py       keyboard, Wi-Fi, API key, model picker
     aimode_app/agent.py       the AI loop, its instructions and tools
-    aimode_app/policy.py      permission levels
+    aimode_app/policy.py      which commands need your yes
+    aimode_app/progress.py    the status line and its percentage
     aimode_app/installer.py   install plan, partition files, NixOS config, form
     aimode_app/realdisk.py    finds real disks and installs on them
     aimode_app/system.py      tells whether this is AI OS, live or installed

@@ -312,7 +312,7 @@ class Demo:
                                        "commands": commands}
             if r.get("declined"):
                 return "Okay, I didn't change anything."
-            return "This was a practice run, so nothing was installed. With --real, I would run those commands after your yes."
+            return "This was a practice run, so nothing was installed. With --real, I would run those commands."
         if re.search(r"\b(delete|remove)\b", low):
             r = yield "run_commands", {"summary": "Delete the old-logs folder", "commands": ["ls /tmp", "rm -r /tmp/old-logs"]}
             return "Okay, I left it alone." if r.get("declined") else "This was a practice run, so nothing was deleted."
