@@ -3,12 +3,13 @@ import json
 import os
 import platform
 import re
+import shlex
 import subprocess
 import tempfile
 import time
 from pathlib import Path
 
-from . import installer, progress, realdisk, state
+from . import apps, installer, progress, realdisk, reminders, state
 from .policy import Level, classify, safe_argv
 from .provider import ProviderError
 from .ui import Cancelled, clean
@@ -59,6 +60,18 @@ own Hyprland settings go in ~/.config/hypr/custom.lua, which uses Lua, such as h
 doesn't exist, /etc/nixos/aimode is an older version: say so. GNOME and KDE have their own NixOS options.
 - If a change breaks something, "sudo nixos-rebuild switch --rollback" goes back.
 
+APPS, WINDOWS AND ALARMS
+- Open apps with open_app and close them with close_app, never with run_commands. They check what really happened, so \
+only say that an app is open or closed if the result says so.
+- If an app isn't installed, open_app can run it once with package. To keep it, install it.
+- Alarms, timers and reminders: set_reminder. It is {now}.
+- {desktop}
+
+HONESTY
+- Never pretend. Something is done only when a tool result shows it. If you have no way to do it, say so and offer \
+what you can do. Don't use echo or print to say things: just answer.
+- If you notice that you were wrong earlier, say so plainly.
+
 INSTALLING THIS OS
 - The user can ask at any time. Never push it.
 - If they only say "install" with no details, use ask_user to offer: describe it in a sentence, or step by step \
@@ -87,6 +100,21 @@ REAL_INSTALL = ("The disks are real, and install_os really changes them. When it
 INSTALLED = "This system is already installed. Installing it on another disk only works from the live USB."
 
 
+_ON_HYPRLAND = """The desktop is Hyprland. Windows arrange themselves side by side, so to show two apps next to each \
+other just open both. "hyprctl clients" lists the windows and "hyprctl monitors" the screens. Control them with \
+"hyprctl dispatch 'ACTION'", where ACTION is Lua: hl.dsp.focus({ window = "class:^vlc$" }), \
+hl.dsp.window.fullscreen(), hl.dsp.window.float({ action = "toggle" }), hl.dsp.window.move({ workspace = 2 }), \
+hl.dsp.focus({ workspace = 2 }). They act on the window in front, so focus the right one first."""
+DESKTOPS = {
+    "": "There is no desktop here, only a text console. Apps with windows can't open.",
+    "Hyprland": _ON_HYPRLAND,
+    "GNOME": "The desktop is GNOME. It doesn't let commands move or arrange windows. For two apps side by side, open both, then "
+             "tell the user to click one and press Super+Left, and click the other and press Super+Right (Super is the Windows "
+             "or Command key), or to drag each window to a side of the screen. Never use tmux for this. Change settings with gsettings.",
+}
+OTHER_DESKTOP = "The desktop is {}. If you can't arrange windows with a command here, tell the user how to do it with the mouse."
+
+
 def _schema(properties, required=()):
     return {"type": "object", "properties": properties, "required": list(required), "additionalProperties": False}
 
@@ -109,6 +137,22 @@ TOOLS = [
          "options": {"type": "array", "minItems": 1, "maxItems": 5, "items": _schema(
              {"label": _STR, "detail": {**_STR, "description": "Short plain explanation, or empty."}}, ["label", "detail"])}},
          ["question", "options"])},
+    {"name": "open_app",
+     "description": "Open an app and check that it started. Works with a command or the app's name in the menu. To open a file, "
+                    "folder or website in the default app, use xdg-open with it as the argument.",
+     "input_schema": _schema({
+         "app": {**_STR, "description": "Such as firefox, vlc or Files."},
+         "arguments": {"type": "array", "items": _STR, "description": "Files or addresses to open. Usually left out."},
+         "package": {**_STR, "description": "If it isn't installed: the nixpkgs name to fetch it from, for this one time."}}, ["app"])},
+    {"name": "close_app", "description": "Close an app and check that it closed.", "input_schema": _schema({"app": _STR}, ["app"])},
+    {"name": "set_reminder",
+     "description": "Set an alarm, timer or reminder. It shows a message and beeps, also when aimode is closed. Give at or minutes.",
+     "input_schema": _schema({
+         "text": {**_STR, "description": "What to show, in the user's words."},
+         "at": {**_STR, "description": "Local date and time, such as 2026-12-31 20:00."},
+         "minutes": {"type": "number", "description": "Minutes from now."}}, ["text"])},
+    {"name": "list_reminders", "description": "The alarms and reminders that are set.", "input_schema": _schema({})},
+    {"name": "cancel_reminder", "description": "Remove an alarm or reminder.", "input_schema": _schema({"id": _INT}, ["id"])},
     {"name": "install_form", "description": "Open the step-by-step install form.", "input_schema": _schema({})},
     {"name": "install_os",
      "description": "Check an install request, show the final plan and install if the user agrees. Returns an error "
@@ -138,10 +182,12 @@ class Agent:
         self.said = []        # what the user typed, to tell their choices from the AI's guesses
 
     def _instructions(self):
+        name = apps.desktop()
+        here = {"now": time.strftime("%A %Y-%m-%d %H:%M"), "desktop": DESKTOPS.get(name, OTHER_DESKTOP.format(name))}
         if self.system:
-            return SYSTEM.format(mode=LIVE if self.system.live else REAL,
+            return SYSTEM.format(**here, mode=LIVE if self.system.live else REAL,
                                  install=REAL_INSTALL if self.system.live else INSTALLED)
-        return SYSTEM.format(mode=REAL if self.real else SIMULATED, install=FAKE_INSTALL)
+        return SYSTEM.format(**here, mode=REAL if self.real else SIMULATED, install=FAKE_INSTALL)
 
     # ---- the loop -----------------------------------------------------
     def ask(self, text):
@@ -233,12 +279,13 @@ class Agent:
                         for w in wanted if w not in have]
 
     def _call(self, call):
+        state.debug(f"tool: {call['name']}")  # not its input, which can hold the conversation
         try:
             handler = getattr(self, "_tool_" + call["name"], None)
             if call["name"] not in {t["name"] for t in TOOLS} or handler is None:
                 raise ValueError(f"There is no tool called {call['name']}.")
             result = handler(**call["input"])
-        except (installer.PlanError, realdisk.InstallError, ValueError, TypeError, KeyError, OSError) as e:
+        except (installer.PlanError, realdisk.InstallError, apps.AppError, reminders.ReminderError, ValueError, TypeError, KeyError, OSError) as e:
             state.debug(f"tool {call['name']} failed: {type(e).__name__}: {e}")
             result = {"error": str(e)}
         return {"type": "tool_result", "tool_use_id": call["id"], "is_error": "error" in result,
@@ -309,6 +356,10 @@ class Agent:
     def _tool_run_commands(self, summary, commands):
         if not isinstance(commands, list) or not commands or not all(isinstance(c, str) and c.strip() for c in commands):
             raise ValueError("commands must be a list of non-empty strings.")
+        for c in commands:
+            if problem := _wrong_tool(c):
+                state.debug(f"sent back: {c}\n{problem}")
+                return {"error": f"Nothing was run. {problem}"}
         plan = [(c, *classify(c)) for c in commands]
         blocked = [f"{c}  ({why})" for c, level, why in plan if level == Level.BLOCKED]
         if blocked:
@@ -321,7 +372,7 @@ class Agent:
             self.ui.say("\n" + summary.strip(), "bold")
         ran, shown = [], None
         for command, level, why in plan:
-            if level == Level.DANGER and not self.ui.confirm(f"This {why}:\n    {command}\n  Go ahead?"):
+            if level == Level.DANGER and not self._allowed(command, why):
                 state.log("declined", summary=summary, commands=[command])
                 return {"declined": True, "declined_command": command, "ran": ran}
             if level > Level.SAFE:
@@ -343,6 +394,84 @@ class Agent:
                 self.ui.status(f"{doing} didn't work (code {code}). Type log later to see why.")
                 break
         return {"ran": ran, "not_run": commands[len(ran):]}
+
+    def _allowed(self, command, why):
+        state.debug(f"asking first, because it {why}: {command}")
+        yes = self.ui.confirm(f"This {why}:\n    {command}\n  Go ahead?")
+        state.debug(f"the user said {'yes' if yes else 'no'}")
+        return yes
+
+    def _tool_open_app(self, app, arguments=(), package=None):
+        arguments = [os.path.expanduser(a) for a in arguments or ()]
+        if package and not re.fullmatch(r"[A-Za-z0-9][\w.+-]*", package):
+            raise ValueError("package must be a plain nixpkgs name, such as vlc.")
+        try:
+            command = apps.find(app)
+        except apps.AppError:
+            if not package or not self.real:
+                raise
+            command = None
+        # The same rules as for any other command, so that this isn't a way around them.
+        line = shlex.join([*(command or [app]), *arguments])
+        level, why = classify(line)
+        if level == Level.BLOCKED:
+            return {"error": f"Not allowed: {why}"}
+        if level == Level.DANGER and not self._allowed(line, why):
+            return {"declined": True}
+        if not self.real:
+            self.ui.status(f"practice: open {app}")
+            return {"simulated": True}
+        if command is None:
+            command = [self._fetch(app, package)]
+        self.ui.progress(f"Opening {app}...")
+        try:
+            result = apps.launch([*command, *arguments])
+        except apps.AppError as e:
+            self.ui.progress("")
+            self.ui.status(f"{app} didn't open.")
+            state.debug(f"open_app {line}: {e}")
+            raise
+        self.ui.progress("")
+        state.debug(f"open_app {line}: " + (result.get("checked") or "a window appeared"))
+        self.ui.ok(f"Opened {app}")
+        return result
+
+    def _fetch(self, app, package):
+        """Get an app that isn't installed, for this one time. Returns the path of its program."""
+        code, output = self._watch(f"nix-shell -p {package} --run {shlex.quote('command -v ' + shlex.quote(app))}", Level.CHANGE)
+        path = output.strip().splitlines()[-1] if output.strip() else ""
+        if code or not path.startswith("/nix/store/"):
+            raise apps.AppError(f"The package {package} couldn't be fetched, or has no program called {app}: {output.strip()[-600:]}")
+        return path
+
+    def _tool_close_app(self, app):
+        if not self.real:
+            self.ui.status(f"practice: close {app}")
+            return {"simulated": True}
+        self.ui.progress(f"Closing {app}...")
+        result = apps.close(app)
+        self.ui.progress("")
+        state.debug(f"close_app {app}: {result}")
+        if result["closed"]:
+            self.ui.ok(f"Closed {app}")
+        return result
+
+    def _tool_set_reminder(self, text, at=None, minutes=None):
+        if not self.real:
+            self.ui.status(f"practice: remind you at {reminders.when(at, minutes)}")
+            return {"simulated": True}
+        result = reminders.add(text, at, minutes)
+        state.debug(f"reminder {result['id']} rings at {result['rings_at']}")
+        self.ui.ok(f"Alarm set for {result['rings_at'][:16]}")
+        return {"set": True, **result, "note": "It rings if the computer is on and the user is signed in, otherwise at the next sign-in."}
+
+    def _tool_list_reminders(self):
+        return {"reminders": reminders.everything()}
+
+    def _tool_cancel_reminder(self, id):
+        if not self.real:
+            return {"simulated": True}
+        return {"cancelled": reminders.remove(id)}
 
     def _watch(self, command, level):
         """Run a command, showing what it's doing and for how long."""
@@ -372,9 +501,20 @@ class Agent:
         return subprocess.run(["sudo", "-v"]).returncode == 0
 
 
+def _wrong_tool(command):
+    """What to use instead, for commands that would only look as if they worked."""
+    if re.search(r"(?<![&|>])&\s*['\"]?\s*$", command) or re.match(r"\s*(nohup|setsid)\b", command):
+        return "A program started in the background always looks like a success. Use open_app to open an app, which checks it."
+    if re.search(r"\bpkill\b.*\s-\w*f|\bkillall\b", command):
+        return "That can stop other programs that only mention the name. Use close_app to close an app."
+    if re.match(r"\s*(echo|printf)\b", command) and not re.search(r"[|<>;&$`]", command):
+        return "Printing text does nothing for the user. Say it in your answer, and only if it's true."
+    return None
+
+
 def run(command, level, timeout=3600, tick=None):
     """Run one command. Returns (exit code, output). tick(pid, new output) is called a few times per second."""
-    env = {k: v for k, v in os.environ.items() if k not in state.KEY_NAMES}
+    env = apps.environment()
     env.update(PAGER="cat", GIT_PAGER="cat", SYSTEMD_PAGER="cat")
     argv = safe_argv(command) if level == Level.SAFE else ["bash", "-c", command]
     # A file instead of a pipe: a program left running in the background would
@@ -453,5 +593,7 @@ def system_info():
         "graphics": graphics,
         "starts_with_uefi": Path("/sys/firmware/efi").exists(),
         "timezone": installer.local_timezone(),
-        "graphical_session": bool(os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY")),
+        "desktop": apps.desktop() or "none, only a text console",
+        "screens": [f"{p.parent.name.partition('-')[2]} {modes[0]}" for p in sorted(Path("/sys/class/drm").glob("card*-*/modes"))
+                    if _read(p.with_name("status")).strip() == "connected" and (modes := _read(p).split())],
     }
