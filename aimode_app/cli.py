@@ -22,14 +22,15 @@ A few words work without the AI:
   setup          connect to the internet or change the AI key
   model          pick a different AI model
   clear          start a new conversation
-  log            show recent errors and technical details
+  log            show the commands I ran, and recent errors
   help           show this
   exit           leave"""
 
 
 def welcome(ui, client, real, ours=None):
     ui.title(f"Welcome to {NAME}, a computer you control by asking.")
-    ui.say("I can change settings, apps and files for you. I ask before I change anything, but I can make mistakes.")
+    ui.say("I can change settings, apps and files for you. I check with you before I download, delete, move or send files, and before "
+           "other sensitive steps. The rest I just do, and I can make mistakes.")
     if client and not client.name:
         ui.say("This is the demo AI, so nothing you type leaves this computer.")
     elif client:
@@ -43,7 +44,7 @@ def welcome(ui, client, real, ours=None):
     elif ours:
         pass
     elif real:
-        ui.warn("Commands you approve really run on this computer. Installing is still simulated.")
+        ui.warn("Commands really run on this computer, most of them without asking. Installing is still simulated.")
     else:
         ui.say("Practice mode: commands that would change something are shown but not run. Start with --real to run them.")
     if ours and not ours.live:
@@ -74,7 +75,7 @@ def main(argv=None):
     p = argparse.ArgumentParser(prog="aimode", description="Control this computer by asking.")
     p.add_argument("prompt", nargs="*", help="do this one thing, then exit")
     p.add_argument("--demo", action="store_true", help="try it offline with a scripted AI and pretend Wi-Fi")
-    p.add_argument("--real", action="store_true", help="really run commands you approve (installing stays simulated)")
+    p.add_argument("--real", action="store_true", help="really run commands (installing stays simulated)")
     p.add_argument("--practice", action="store_true", help="on AI OS: only show changes, with pretend disks")
     p.add_argument("--disks", choices=("windows", "full", "empty", "linux", "two"), default="windows",
                    help="which pretend disk the installer sees (default: windows)")
