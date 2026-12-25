@@ -34,6 +34,8 @@ in
 
   config = lib.mkIf (config.programs.aimode.enable && cfg.enable) {
     programs.hyprland.enable = true;
+    # Hyprland starts our bar itself. This would add a second, unstyled one.
+    programs.waybar.enable = lib.mkForce false;
     environment.systemPackages = [ tools launcher ] ++ (with pkgs; [
       foot fuzzel thunar waybar mako swaybg libnotify wl-clipboard papirus-icon-theme adwaita-icon-theme gnome-themes-extra
     ]);
@@ -63,7 +65,9 @@ in
     services.greetd = lib.mkIf (!(others.gdm.enable || others.sddm.enable || others.ly.enable)) {
       enable = lib.mkDefault true;
       useTextGreeter = lib.mkDefault true;  # Keeps startup messages from being drawn over it
-      settings.default_session.command = lib.mkDefault (lib.concatStringsSep " " [
+      # Forced, so that leftovers of an earlier hand-made setup don't open another desktop.
+      settings.default_session.user = lib.mkForce "greeter";
+      settings.default_session.command = lib.mkForce (lib.concatStringsSep " " [
         (lib.getExe pkgs.tuigreet) "--time" "--remember" "--asterisks"
         "--theme" "'border=cyan;prompt=cyan;button=cyan;action=gray'"
         "--greeting" "'Welcome to AI OS'"
