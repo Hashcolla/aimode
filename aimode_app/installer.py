@@ -14,7 +14,10 @@ import zoneinfo
 from dataclasses import dataclass, field
 from pathlib import Path
 
+GIB = 1024 ** 3
+MIB = 1024 ** 2
 MIN_ROOT_GB = 20
+MODES = ("free_space", "shrink", "replace", "whole_disk")
 DESKTOPS = ("none", "hyprland", "gnome", "kde")
 KEYMAP = re.compile(r"[a-z][a-z0-9_-]{0,30}")
 
@@ -30,6 +33,21 @@ class Partition:
     type: str          # systemd-repart type name, or "windows" / "other"
     note: str
     id: str = ""       # its unique ID on a real disk
+    format: str = ""   # such as "ntfs"
+    start: int = 0     # in bytes, on a real disk
+    length: int = 0    # in bytes, on a real disk
+
+
+@dataclass
+class Contents:
+    """What is inside a partition, found by looking into it without changing it."""
+    used_gb: float = 0
+    smallest_gb: int = 0         # how small it can safely become, or 0 if it can't be shrunk
+    why_not: str = ""            # why it can't be shrunk
+    items: list = field(default_factory=list)   # names of the files and folders at the top
+    looked: bool = False         # whether items is known
+    has_windows: bool = False
+    paused: bool = False         # Windows was put to sleep, not shut down, and still expects its disks unchanged
 
 
 @dataclass
@@ -40,25 +58,55 @@ class Disk:
     partitions: list = field(default_factory=list)
     largest_free_gb: int = 0
     table: str = ""    # "gpt", "dos" (the old kind) or "" when unknown
+    length: int = 0    # in bytes, on a real disk
 
     @property
     def systems(self):
-        return sorted({p.note for p in self.partitions if p.type == "windows"
-                       or p.type.startswith("root")})
+        return sorted({"Windows" if p.type == "windows" else p.note for p in self.partitions
+                       if p.type in ("windows", "macos") or p.type.startswith("root")})
+
+    def device(self, number):
+        """The name of a partition, such as sda1 or nvme0n1p1."""
+        return f"{self.name}{'p' if self.name[-1].isdigit() else ''}{number}"
+
+    def partition(self, number):
+        found = next((p for p in self.partitions if p.number == number), None)
+        if found is None:
+            raise PlanError(f"{self.name} has no partition {number}. It has: "
+                            + (", ".join(f"{p.number} ({p.note}, {p.size_gb} GB)" for p in self.partitions) or "none") + ".")
+        return found
+
+    def room_without(self, partition, keep=0):
+        """The largest free space in GB if the partition is deleted, or cut down to keep bytes."""
+        if not self.length:  # a made-up disk, without exact positions
+            return max(self.largest_free_gb, int(partition.size_gb - keep / GIB))
+        return largest_gap(self.length, [(p.start, keep if p is partition else p.length) for p in self.partitions
+                                         if p is not partition or keep])
 
     def describe(self):
         return {
             "name": self.name, "model": self.model, "size_gb": self.size_gb,
             "largest_free_space_gb": self.largest_free_gb,
             "existing_systems": self.systems,
-            "partitions": [{k: v for k, v in vars(p).items() if k != "id"} for p in self.partitions],
+            "partitions": [{k: v for k, v in vars(p).items() if k not in ("id", "start", "length")} for p in self.partitions],
         }
+
+
+def largest_gap(size, spans):
+    """Whole GB in the largest free stretch between (start, length) spans, less a little for alignment and the
+    partition table."""
+    edge, largest = MIB, 0
+    for start, length in sorted(spans):
+        largest = max(largest, start - edge)
+        edge = max(edge, start + length)
+    largest = max(largest, size - MIB - edge)
+    return max(0, largest - 4 * MIB) // GIB
 
 
 def _windows(size):
     return [Partition(1, 0.1, "esp", "Windows startup files"),
             Partition(2, 0.016, "other", "Microsoft reserved"),
-            Partition(3, size, "windows", "Windows")]
+            Partition(3, size, "windows", "Windows", format="ntfs")]
 
 
 def fake_disks(scenario):
@@ -78,7 +126,7 @@ def fake_disks(scenario):
 @dataclass
 class Request:
     disk: str
-    mode: str                     # "free_space" or "whole_disk"
+    mode: str                     # one of MODES
     username: str
     timezone: str
     locale: str = "en_US.UTF-8"
@@ -91,6 +139,8 @@ class Request:
     boot_gb: int = 1
     swap_gb: int = -1             # -1 = decide from the space there is
     root_gb: int = 0              # 0 = everything that is left
+    partition: int = 0            # shrink or replace: the number of the partition to take space from
+    take_gb: int = 0              # shrink: how much to take. 0 = decide from what is unused
 
 
 REQUIRED = ("disk", "mode", "username", "timezone")
@@ -114,7 +164,10 @@ def make_request(data):
     def check(ok, message):
         if not ok:
             raise PlanError(message)
-    check(r.mode in ("free_space", "whole_disk"), "mode must be free_space or whole_disk.")
+    check(r.mode in MODES, f"mode must be one of: {', '.join(MODES)}.")
+    check((r.partition > 0) == (r.mode in ("shrink", "replace")),
+          "Give the partition number for shrink and replace, and leave it out for the other modes.")
+    check(r.take_gb >= 0 and (r.mode == "shrink" or not r.take_gb), "take_gb is only for shrink, and can't be negative.")
     check(re.fullmatch(r"[a-z_][a-z0-9_-]{0,30}", r.username) and r.username not in ("root", "nobody"),
           "The user name must be lowercase letters, numbers, - or _, start with a letter, and not be root.")
     check(re.fullmatch(r"[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?", r.hostname),
@@ -142,6 +195,9 @@ class Plan:
     keeps_esp: bool
     ids: list                     # a new unique ID for each new partition
     release: str = "26.11"        # the NixOS release being installed
+    partition: Partition = None   # shrink or replace: the one that gives its space
+    inside: Contents = None       # and what is in it
+    keep: int = 0                 # shrink: its new size in bytes
 
     @property
     def esp_id(self):
@@ -152,11 +208,19 @@ class Plan:
         return [f"{name:<14} {size} GB" for _, _, size, name in self.new]
 
 
-def make_plan(request, disks, release="26.11"):
-    disk = next((d for d in disks if d.name == request.disk.removeprefix("/dev/")), None)
-    if disk is None:
-        raise PlanError(f"No disk called {request.disk}. Available: {', '.join(d.name for d in disks)}.")
+def fake_look(disk, partition):
+    """What a made-up partition holds."""
+    if partition.format != "ntfs":
+        return Contents(why_not="only Windows (NTFS) partitions can be shrunk")
+    used = round(partition.size_gb / 4)
+    return Contents(used, used + 10, items=["Program Files", "Users", "Windows"], looked=True, has_windows=True)
 
+
+def make_plan(request, disks, release="26.11", look=fake_look):
+    """look(disk, partition) tells what is inside a partition."""
+    disk = find_disk(request.disk, disks)
+    partition = inside = None
+    keep = 0
     if request.mode == "whole_disk":
         space, keeps_esp = disk.size_gb - 1, False
     else:
@@ -164,11 +228,21 @@ def make_plan(request, disks, release="26.11"):
             raise PlanError(f"{disk.name} uses the old MBR partition style, so the installer can only use it by erasing "
                             "the whole disk. Ask the user first.")
         space = disk.largest_free_gb
-        keeps_esp = any(p.type == "esp" for p in disk.partitions)
+        if request.partition:
+            partition = disk.partition(request.partition)
+            if partition.type == "esp":
+                raise PlanError(f"Partition {partition.number} holds the files that start this computer, so it has to stay.")
+            inside = look(disk, partition)
+        if request.mode == "shrink":
+            keep = _keep(request, disk, partition, inside)
+        if partition:
+            space = disk.room_without(partition, keep)
+        others = [p for p in disk.partitions if p is not partition or keep]
+        keeps_esp = any(p.type == "esp" for p in others)
         # systemd-repart pairs a new definition with an existing partition of the
         # same type. With another Linux on the disk it could pick up *its* root
         # or swap instead of making a new one, so stop here.
-        clash = [p.note for p in disk.partitions if p.type in ("root", "swap", "xbootldr")]
+        clash = [p.note for p in others if p.type in ("root", "swap", "xbootldr")]
         if clash:
             raise PlanError(f"This disk already has another Linux system ({', '.join(clash)}). Installing next "
                             "to it isn't supported yet, because its partitions could be mistaken for ours.")
@@ -180,9 +254,8 @@ def make_plan(request, disks, release="26.11"):
     need = space - left + request.swap_gb
     if space < need:
         help_text = f" It fits with {left} GB of swap." if left >= 0 else ""
-        if left < 0 and request.mode == "free_space" and "Windows" in disk.systems:
-            help_text = (" The user can make room inside Windows: open Disk Management, right-click the C: "
-                         "drive, choose Shrink Volume, leave the new space unallocated, then start this USB again.")
+        if left < 0 and request.mode == "free_space":
+            help_text = _ways_to_make_room(disk, need)
         raise PlanError(f"{disk.name} has {space} GB available but this needs at least {need} GB.{help_text}")
     root = request.root_gb or space - request.boot_gb - request.swap_gb
     if root < MIN_ROOT_GB:
@@ -192,7 +265,46 @@ def make_plan(request, disks, release="26.11"):
     if request.swap_gb:
         new.append(("swap", "swap", request.swap_gb, "Swap"))
     new.append(("root", "btrfs", root, "System"))
-    return Plan(request, disk, new, keeps_esp, [str(uuid.uuid4()) for _ in new], release)
+    return Plan(request, disk, new, keeps_esp, [str(uuid.uuid4()) for _ in new], release,
+                partition, inside, keep)
+
+
+def find_disk(name, disks):
+    disk = next((d for d in disks if d.name == name.removeprefix("/dev/")), None)
+    if disk is None:
+        raise PlanError(f"No disk called {name}. Available: {', '.join(d.name for d in disks) or 'none'}. A disk that is "
+                        "in use isn't listed, so unmount its partitions first.")
+    return disk
+
+
+def _keep(request, disk, partition, inside):
+    """How many bytes a partition keeps when it is shrunk."""
+    where = f"Partition {partition.number}"
+    if inside.why_not:
+        raise PlanError(f"{where} can't be shrunk: {inside.why_not}.")
+    spare = int(partition.size_gb) - inside.smallest_gb
+    need = request.boot_gb + (request.root_gb or MIN_ROOT_GB) + max(0, request.swap_gb)
+    if spare < need:
+        raise PlanError(f"{where} can only give {max(0, spare)} GB, because {inside.used_gb} GB of its {partition.size_gb} GB is "
+                        f"in use and it needs some room itself. This needs at least {need} GB. Another partition may have more.")
+    take = request.take_gb or max(need, _suggested_take(spare))
+    if take > spare:
+        raise PlanError(f"{where} can give at most {spare} GB, so {take} GB is too much.")
+    # A little more than asked for, because partitions start and end on whole MB.
+    return ((partition.length or int(partition.size_gb * GIB)) - take * GIB - 8 * MIB) // MIB * MIB
+
+
+def _suggested_take(spare):
+    """Half of the unused space, but at least enough for a system with room to grow, if there is that much."""
+    return max(spare // 2, min(spare, 40))
+
+
+def _ways_to_make_room(disk, need):
+    ways = [f"{p.number} ({p.note}, {p.size_gb} GB)" for p in disk.partitions if p.type != "esp" and p.size_gb >= need]
+    if not ways:
+        return ""
+    return (f" Space can come from one of these partitions: {', '.join(ways)}. Use mode shrink to take the unused part of a "
+            "Windows one and keep its files, or mode replace to delete one with everything in it. Let the user choose.")
 
 
 def summary(plan):
@@ -201,9 +313,16 @@ def summary(plan):
     if r.mode == "whole_disk":
         lost = ", ".join(d.systems) or ("existing partitions" if d.partitions else "nothing, the disk is empty")
         lines.append(f"ERASED        {'everything: ' if d.partitions else ''}{lost}")
-    else:
+    elif r.mode == "free_space":
         lines.append(f"Kept          {', '.join(d.systems) or 'all existing partitions'}")
         lines.append("ERASED        nothing, only free space is used")
+    else:
+        lines += ["", "Partitions that are there now"]
+        for p in d.partitions:
+            fate = "kept"
+            if p is plan.partition:
+                fate = f"SHRUNK to {plan.keep / GIB:.1f} GB, its files are kept" if plan.keep else "DELETED with everything in it"
+            lines.append(f"  {p.number:<3} {p.size_gb:>6} GB  {p.note:<28} {fate}")
     lines += ["", "New partitions"] + [f"  {row}" for row in plan.rows()]
     lines += ["", f"User          {r.username}", f"Computer      {r.hostname}", f"Time zone     {r.timezone}",
               f"Language      {r.locale}", f"Keyboard      {r.keyboard}", f"Desktop       {r.desktop}",
@@ -268,6 +387,29 @@ def nix_config(plan):
 
 
 # ---- confirm and run --------------------------------------------------
+def _confirm_partition(plan, ui):
+    """Deleting or shrinking a partition is always the user's own decision, made here."""
+    p, inside, name = plan.partition, plan.inside, plan.disk.device(plan.partition.number)
+    if plan.keep:
+        ui.warn(f"{name} ({p.note}) becomes smaller. Its files should stay, but a power cut or a bad disk while this runs can "
+                "damage them. Copy anything important to another disk first, and keep a laptop plugged in.")
+        return ui.confirm(f"Shrink {name} and install with this plan?")
+    if inside.has_windows:
+        ui.warn(f"{name} holds Windows itself. Windows won't start any more.")
+    if inside.paused:
+        ui.warn("Windows was put to sleep instead of shut down. If you start it again it may damage the new system. To be safe, "
+                "start Windows, hold Shift while you click Shut down, and then come back.")
+    if not inside.looked:
+        ui.warn(f"I can't look inside {name}, so I don't know what is in it.")
+    elif inside.items:
+        more = len(inside.items) - 12
+        ui.warn(f"{name} has {inside.used_gb} GB in use. It holds: {', '.join(inside.items[:12])}{f' and {more} more' if more > 0 else ''}")
+    else:
+        ui.say(f"{name} has no files of yours that I can see.", "dim")
+    ui.warn(f"Everything in {name} will be deleted. This can not be undone.")
+    return ui.confirm_word("", name)
+
+
 def confirm_and_install(plan, ui, out_dir, pause=0.4, system=None):
     """Returns (installed, folder or None). The user must agree here, in code.
     Without a system the install is a simulation."""
@@ -278,7 +420,9 @@ def confirm_and_install(plan, ui, out_dir, pause=0.4, system=None):
     ui.title("Final check")
     ui.say(summary(plan))
     print()
-    if r.mode == "whole_disk" and plan.disk.partitions:
+    if plan.partition:
+        agreed = _confirm_partition(plan, ui)
+    elif r.mode == "whole_disk" and plan.disk.partitions:
         ui.warn(f"Everything on {plan.disk.name} {'will' if system else 'would'} be erased. This {'can' if system else 'could'} not be undone.")
         agreed = ui.confirm_word("", plan.disk.name)
     else:
@@ -315,7 +459,7 @@ def confirm_and_install(plan, ui, out_dir, pause=0.4, system=None):
     return True, folder
 
 
-def form(ui, disks, keyboard, release="26.11"):
+def form(ui, disks, keyboard, release="26.11", look=fake_look):
     """The manual, step-by-step install. Works without the AI."""
     ui.title("Step-by-step install")
     ui.say("Press Enter to accept a suggestion. Ctrl+C cancels.", "dim")
@@ -326,11 +470,35 @@ def form(ui, disks, keyboard, release="26.11"):
     disk = disks[index]
     data = {"disk": disk.name, "mode": "whole_disk", "keyboard": keyboard}
     if disk.partitions:
-        i, _ = ui.choose(f"{disk.name} already has: {', '.join(disk.systems) or 'some partitions'}. What should I do?", [
-            ("Use only the free space", f"{disk.largest_free_gb} GB free. Nothing is deleted."
-             if disk.largest_free_gb > MIN_ROOT_GB else "Not enough room yet. I'll explain how to make some."),
-            ("Erase the whole disk", "Deletes everything on it, including other systems.")], allow_text=False)
-        data["mode"] = ("free_space", "whole_disk")[i]
+        ways = [("free_space", "Use only the free space", f"{disk.largest_free_gb} GB free. Nothing is deleted."),
+                ("shrink", "Shrink a Windows partition", "Takes unused space from it and keeps its files."),
+                ("replace", "Delete one partition and use its space", "Everything in that partition is lost. The others stay."),
+                ("whole_disk", "Erase the whole disk", "Deletes everything on it, including other systems.")]
+        if disk.table == "dos":
+            ways = ways[3:]
+        elif disk.largest_free_gb <= MIN_ROOT_GB:
+            ways = ways[1:]
+        if not any(p.format == "ntfs" and p.size_gb > MIN_ROOT_GB for p in disk.partitions):
+            ways = [w for w in ways if w[0] != "shrink"]
+        i, _ = ui.choose(f"{disk.name} already has: {', '.join(disk.systems) or 'some partitions'}. What should I do?",
+                         [w[1:] for w in ways], allow_text=False, recommend=ways[0][0] in ("free_space", "shrink"))
+        data["mode"] = ways[i][0]
+        if data["mode"] in ("shrink", "replace"):
+            able = [p for p in disk.partitions if p.size_gb > MIN_ROOT_GB and p.type != "esp"
+                    and (data["mode"] == "replace" or p.format == "ntfs")]
+            if not able:
+                raise PlanError(f"No partition on {disk.name} is large enough. This needs at least {MIN_ROOT_GB + 1} GB.")
+            i, _ = ui.choose("Which partition?", [(f"Partition {p.number}: {p.note}", f"{p.size_gb} GB") for p in able],
+                             allow_text=False, recommend=False)
+            data["partition"] = able[i].number
+            if data["mode"] == "shrink":
+                ui.status(f"Looking at partition {able[i].number}. This can take a minute")
+                spare = int(able[i].size_gb) - look(disk, able[i]).smallest_gb
+                if spare > MIN_ROOT_GB:
+                    while not (answer := ui.text(f"How many GB should I take? At most {spare}",
+                                                 str(_suggested_take(spare)))).isdecimal():
+                        ui.warn("Please enter a whole number.")
+                    data["take_gb"] = int(answer)
 
     i, _ = ui.choose("How should the space be divided?", [
         ("Decide for me", "Startup files 1 GB, up to 8 GB of swap, the rest for the system."),
@@ -344,9 +512,9 @@ def form(ui, disks, keyboard, release="26.11"):
                 ui.warn("Please enter a whole number.")
             data[key] = int(answer)
     try:  # find out now, not after five more questions
-        make_plan(make_request({**data, "username": "user", "timezone": "UTC"}), disks)
+        make_plan(make_request({**data, "username": "user", "timezone": "UTC"}), disks, look=look)
     except PlanError as e:
-        raise PlanError(str(e).replace("The user can", "You can")) from None
+        raise PlanError(str(e).split(" Use mode")[0]) from None
 
     def ask(key, label, default):
         while True:
@@ -366,7 +534,7 @@ def form(ui, disks, keyboard, release="26.11"):
         ("None", "Text only. You can add one later by asking."), ("Hyprland", "The AI OS desktop: a dock, an app launcher and aimode open at the start."),
         ("GNOME", "Simple and polished."), ("KDE", "Familiar if you come from Windows.")], allow_text=False)
     data["desktop"] = label.lower()
-    return make_plan(make_request(data), disks, release)
+    return make_plan(make_request(data), disks, release, look)
 
 
 def local_timezone():

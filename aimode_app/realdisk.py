@@ -3,10 +3,13 @@
 Only used when aimode is part of the live system (see system.py). Everything here
 is a fixed list of steps: the AI can fill in a request, but it can't change what runs.
 """
+import contextlib
 import json
 import os
 import queue
 import re
+import shutil
+import signal
 import subprocess
 import threading
 import time
@@ -14,10 +17,8 @@ from collections import deque
 from pathlib import Path
 
 from . import state
-from .installer import Disk, Partition, PlanError, nix_config, repart_files
+from .installer import GIB, MIB, Contents, Disk, Partition, PlanError, largest_gap, nix_config, repart_files
 
-GIB = 1024 ** 3
-MIB = 1024 ** 2
 SECTOR = 512            # lsblk always reports START in these
 _STORE = re.compile(r"/nix/store/[a-z0-9]{32}-")  # only noise in a progress line
 MIN_DISK_GB = 8         # hides card readers and tiny USB sticks
@@ -26,15 +27,18 @@ CHANNEL = "/nix/var/nix/profiles/per-user/root/channels/nixos"
 
 _ESP = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b"
 _XBOOTLDR = "bc13c2ff-59e6-4262-a352-b275fd6f7172"
+_APFS = "7c3457ef-0000-11aa-aa11-00306543ecac"
 _SWAP = "0657fd6d-a4ab-43c4-84e5-0933c84b4f4f"
 _ROOT = {"4f68bce3-e8cd-4db1-96e7-fbcaf984b709", "b921b045-1df0-41c3-af44-4c6f280d3fae"}
+_WINDOWS_PARTS = {"e3c9e316-0b5c-4db8-817d-f92df00215ae": "Microsoft reserved",
+                  "de94bba4-06d1-4d40-a16a-bfd50179d6ac": "Windows recovery"}
 _LINUX_FORMATS = {"ext2", "ext3", "ext4", "btrfs", "xfs", "f2fs", "bcachefs", "zfs_member", "crypto_LUKS",
                   "LVM2_member", "linux_raid_member"}
 
 
 # ---- looking ----------------------------------------------------------
 def list_disks():
-    columns = "NAME,TYPE,SIZE,MODEL,RO,FSTYPE,LABEL,PARTTYPE,PARTUUID,PTTYPE,MOUNTPOINTS,START"
+    columns = "NAME,TYPE,SIZE,MODEL,RO,FSTYPE,LABEL,PARTTYPE,PARTUUID,PTTYPE,MOUNTPOINTS,START,PARTN"
     try:
         out = subprocess.run(["lsblk", "--json", "--bytes", "--output", columns],
                              capture_output=True, text=True, check=True).stdout
@@ -54,11 +58,11 @@ def parse_disks(data):
         if size < MIN_DISK_GB * GIB:
             continue
         parts = [p for p in d.get("children", []) if p["type"] == "part"]
-        found = [_partition(i, p) for i, p in enumerate(parts, 1)]
+        found = [_partition(p.get("partn") or i, p) for i, p in enumerate(parts, 1)]
         if not parts and (d["fstype"] or d.get("children")):  # a whole disk formatted without partitions
             found = [Partition(1, _gb(size), _kind(d), _note(d))]
-        gaps = _largest_gap(size, parts) if d["pttype"] != "dos" and (parts or not found) else 0
-        disks.append(Disk(d["name"], (d["model"] or "Disk").strip(), size // GIB, found, gaps, table=d["pttype"] or ""))
+        gaps = largest_gap(size, [(p.start, p.length) for p in found]) if d["pttype"] != "dos" and (parts or not found) else 0
+        disks.append(Disk(d["name"], (d["model"] or "Disk").strip(), size // GIB, found, gaps, table=d["pttype"] or "", length=size))
     return disks
 
 
@@ -83,27 +87,100 @@ def _kind(p):
     if fmt in ("ntfs", "BitLocker"):
         # Small NTFS partitions are Windows' recovery tools, not Windows itself.
         return "windows" if int(p["size"]) > 10 * GIB else "other"
+    if fmt == "apfs" or kind == _APFS:
+        return "macos"
     return "other"
 
 
 def _note(p):
     names = {"esp": "Startup files", "xbootldr": "Linux startup files", "swap": "Swap", "root": "Another Linux",
-             "windows": "Windows"}
-    return names.get(_kind(p)) or p["label"] or p["fstype"] or "Unknown contents"
+             "macos": "macOS"}
+    if _kind(p) == "windows":  # a second drive in Windows looks the same as Windows' own, so show its name
+        return f'Windows drive "{p["label"]}"' if p["label"] else "Windows drive"
+    return (names.get(_kind(p)) or _WINDOWS_PARTS.get((p["parttype"] or "").lower()) or p["label"] or p["fstype"]
+            or "Unknown contents")
 
 
 def _partition(number, p):
-    return Partition(number, _gb(int(p["size"])), _kind(p), _note(p), p["partuuid"] or "")
+    return Partition(number, _gb(int(p["size"])), _kind(p), _note(p), p["partuuid"] or "",
+                     p["fstype"] or "", int(p["start"]) * SECTOR, int(p["size"]))
 
 
-def _largest_gap(size, parts):
-    """Whole GB in the largest free stretch, less a little for alignment and the partition table."""
-    edge, largest = MIB, 0
-    for start, length in sorted((int(p["start"]) * SECTOR, int(p["size"])) for p in parts):
-        largest = max(largest, start - edge)
-        edge = max(edge, start + length)
-    largest = max(largest, size - MIB - edge)
-    return max(0, largest - 4 * MIB) // GIB
+# ---- looking inside a partition ---------------------------------------
+_RESIZE = ("ntfsresize", "--no-progress-bar")
+
+
+def _read(*argv, limit=1 << 20, errors=subprocess.DEVNULL):
+    """Runs a command that only reads. Returns (exit code, the start of what it printed)."""
+    argv = _as_root(argv)
+    state.debug("look: " + " ".join(argv))
+    try:
+        with subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=errors) as process:
+            out = process.stdout.read(limit)
+            process.stdout.close()  # a program that still has more to say stops here
+            return process.wait(), out
+    except OSError as e:
+        return 127, str(e).encode()
+
+
+def _as_root(argv):
+    argv = [str(a) for a in argv]
+    argv[0] = shutil.which(argv[0]) or argv[0]  # sudo may look for programs in fewer places than we do
+    return ["sudo", *argv] if os.geteuid() else argv
+
+
+def look(disk, partition):
+    """What is inside a partition, and how small it can become. Changes nothing."""
+    if partition.format != "ntfs":
+        locked = ", and this one is locked with BitLocker" if partition.format == "BitLocker" else ""
+        return Contents(why_not="only Windows (NTFS) partitions can be shrunk" + locked)
+    device = f"/dev/{disk.device(partition.number)}"
+    code, out = _read(*_RESIZE, "--info", device, errors=subprocess.STDOUT)
+    text = out.decode(errors="replace")
+    why_not = ""
+    if code and "scheduled for check" in text:
+        # Windows wants to check this partition first. ntfsresize also sets that mark itself, and then going on is safe. It was
+        # ntfsresize if the files area is already smaller than the partition, because Windows always keeps the two the same.
+        code, out = _read(*_RESIZE, "--info", "--force", device, errors=subprocess.STDOUT)
+        text = out.decode(errors="replace")
+        sizes = [int(n) for n in re.findall(r"^Current (?:volume|device) size\s*: (\d+) bytes", text, re.M)]
+        if len(sizes) != 2 or sizes[1] - sizes[0] < MIB:
+            why_not = ("Windows has marked it for a check. Start Windows, run \"chkdsk /f\" on that drive, shut down with Shift "
+                       "held, and try again")
+    smallest = re.search(r"You might resize at (\d+) bytes", text)
+    names = _names(device)
+    result = Contents(items=names or [], looked=names is not None, paused=_paused(disk),
+                      has_windows="windows" in (n.lower() for n in names or []))
+    if smallest:
+        used = int(smallest[1])
+        result.used_gb = _gb(used)
+        result.smallest_gb = -(-(used + max(GIB, used // 10)) // GIB)  # and some room to keep working
+    if result.paused:
+        why_not = ("Windows is asleep instead of shut down, and changing its disks now would damage files. Start Windows, hold "
+                   "Shift while you click Shut down, and try again")
+    elif not why_not and (code or not smallest):
+        errors = re.findall(r"^ERROR: (.+)", text, re.M)
+        why_not = f"checking it failed ({errors[-1].rstrip('.') if errors else 'no details'})"
+    if why_not:
+        result.why_not, result.smallest_gb = why_not, 0
+    return result
+
+
+_HIDDEN = {"system volume information", "$recycle.bin"}  # Windows makes these on every drive
+
+
+def _names(device):
+    code, out = _read("ntfsls", "--force", device)
+    if code:
+        return None
+    lines = [line.strip() for line in out.decode(errors="replace").splitlines()]
+    return sorted((n for n in lines if n and n not in (".", "..") and n.lower() not in _HIDDEN), key=str.lower)
+
+
+def _paused(disk):
+    """Whether a Windows on this disk was put to sleep or "shut down" with Fast Startup, which is a kind of sleep."""
+    return any(_read("ntfscat", "--force", f"/dev/{disk.device(p.number)}", "hiberfil.sys", limit=4)[1].lower() == b"hibr"
+               for p in disk.partitions if p.format == "ntfs")
 
 
 # ---- installing -------------------------------------------------------
@@ -131,9 +208,7 @@ class Runner:
         self.ui = ui
 
     def __call__(self, *argv, stdin=None, note=None):
-        argv = [str(a) for a in argv]
-        if os.geteuid():
-            argv = ["sudo", *argv]
+        name, argv = argv[0], _as_root(argv)
         state.debug("install: " + " ".join(argv))
         last, start = deque(maxlen=15), time.monotonic()
         process = subprocess.Popen(argv, stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
@@ -159,14 +234,15 @@ class Runner:
                     self.ui.progress(f"{note} {minutes}:{seconds:02}  {_STORE.sub('', last[-1]) if last else ''}")
             code = process.wait()
         except BaseException:
-            process.terminate()
+            if signal.getsignal(signal.SIGINT) != signal.SIG_IGN:  # see _unstoppable
+                process.terminate()
             process.wait()
             raise
         finally:
             if note:
                 self.ui.progress("")
         if code:
-            raise InstallError(f"{argv[1] if argv[0] == 'sudo' else argv[0]} failed: " + " / ".join(list(last)[-5:]))
+            raise InstallError(f"{name} failed: " + " / ".join(list(last)[-5:]))
         return "\n".join(last)
 
     def write(self, path, text, mode="0644"):
@@ -193,6 +269,11 @@ def install(plan, password_hash, ui, files_dir, system):
     device = f"/dev/{plan.disk.name}"
     ids = {kind: uuid for (kind, *_), uuid in zip(plan.new, plan.ids)}
     empty = "force" if r.mode == "whole_disk" else "refuse" if plan.disk.partitions else "allow"
+    if plan.partition:
+        _rehearse(run, plan, device, files_dir)
+        ui.ok("Tried the partition changes on a copy of the partition table")
+        _make_room(run, plan, device)
+        ui.ok(f"{'Shrank' if plan.keep else 'Deleted'} partition {plan.partition.number}")
     repart = ["systemd-repart", f"--definitions={files_dir / 'repart.d'}", f"--empty={empty}", "--pretty=no"]
 
     run(*repart, "--dry-run=yes", device)
@@ -232,8 +313,78 @@ def install(plan, password_hash, ui, files_dir, system):
     finally:
         if mounted:
             _unmount(run, ids.get("swap"))
-        if not done and r.mode == "free_space":
+        if not done and r.mode != "whole_disk":
             _remove_new_partitions(run, device, plan.ids)
+
+
+def _change_table(run, plan, target, size):
+    """Deletes the plan's partition from a partition table, or moves its end so that it is size bytes long."""
+    number = plan.partition.number
+    if not plan.keep:
+        run("sfdisk", "--delete", target, number)
+    else:
+        run("sfdisk", "--partno", number, target, stdin=f",{size // _sector(plan.disk.name)}\n")
+
+
+def _sector(name):
+    try:
+        return int(Path(f"/sys/block/{name}/queue/logical_block_size").read_text())
+    except (OSError, ValueError):
+        return SECTOR
+
+
+def _rehearse(run, plan, device, folder):
+    """Does all partition changes on an empty file with the same partition table, to find problems while nothing has changed."""
+    copy, table, sector = folder / "rehearsal.img", folder / "partitions-before.txt", _sector(plan.disk.name)
+    # The saved table is also kept, in case someone has to put the partitions back by hand.
+    code, saved = _read("sfdisk", "--dump", device)
+    if code:
+        raise InstallError("Couldn't read the partition table, so nothing was changed.")
+    table.write_bytes(saved)
+    try:
+        with open(copy, "wb") as f:
+            f.truncate(plan.disk.length)
+        run("sfdisk", "--sector-size", sector, copy, stdin=saved.decode())
+        _change_table(lambda name, *a, **k: run(name, "--sector-size", sector, *a, **k), plan, copy, plan.keep)
+        run("systemd-repart", f"--definitions={folder / 'repart.d'}", "--empty=refuse", "--pretty=no",
+            f"--sector-size={sector}", "--dry-run=yes", copy)
+    except InstallError as e:
+        raise InstallError(f"The partition changes didn't work on a copy, so nothing was changed. {e}") from None
+    finally:
+        copy.unlink(missing_ok=True)
+
+
+def _make_room(run, plan, device):
+    """Deletes or shrinks the partition that the user chose. First the files area is made smaller, then the partition."""
+    if not plan.keep:
+        with _unstoppable():
+            _change_table(run, plan, device, 0)
+            run("udevadm", "settle")
+        return
+    part, resize = f"/dev/{plan.disk.device(plan.partition.number)}", (*_RESIZE, "--force")
+    size = ("--size", plan.keep)
+    run(*resize, "--no-action", *size, part, note="Checking")
+    with _unstoppable():  # stopping halfway would damage files
+        try:
+            run(*resize, *size, part, stdin="y\n", note="Shrinking, please don't turn off the computer")
+            _change_table(run, plan, device, plan.keep)
+            run("udevadm", "settle")
+            run(*resize, "--info", part)
+        except InstallError as e:
+            raise InstallError(f"Shrinking partition {plan.partition.number} didn't finish, and nothing was installed. Don't try "
+                               f"again before checking that partition. {e}") from None
+
+
+@contextlib.contextmanager
+def _unstoppable():
+    """Ctrl+C, Ctrl+Z and a lost SSH connection don't interrupt what runs in here, or the programs it starts."""
+    signals = (signal.SIGINT, signal.SIGTSTP, signal.SIGHUP)
+    before = [signal.signal(s, signal.SIG_IGN) for s in signals]
+    try:
+        yield
+    finally:
+        for s, handler in zip(signals, before):
+            signal.signal(s, handler)
 
 
 def _remove_new_partitions(run, device, ids):

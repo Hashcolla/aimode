@@ -79,7 +79,12 @@ INSTALLING THIS OS
 zone, desktop, apps. Give one example.
 - Otherwise take what they said, call get_system_info, fill sensible defaults and ask only for what's missing. \
 Never make up the user name: ask for it, because they need it to sign in.
-- If another system is on the disk, never choose whole_disk unless the user clearly asked to erase it.
+- If anything is on the disk, never choose whole_disk unless the user clearly asked to erase the whole disk. Naming a \
+partition is not that.
+- Without enough free space, the installer can make room itself: mode shrink takes unused space from a Windows partition \
+and keeps its files, mode replace deletes one partition and uses its space. Look first with look_in_partition, then let the \
+user choose, by partition number. Only use replace for a partition that the user named and agreed to lose. Don't send them \
+to Windows for this unless the installer says so, and never resize or delete partitions with run_commands.
 - Before install_os, offer to decide the partition sizes for them unless they already gave sizes or said to decide.
 - Then call install_os. It shows the final plan and asks for the final yes, so don't repeat the plan.
 - {install}
@@ -153,14 +158,21 @@ TOOLS = [
          "minutes": {"type": "number", "description": "Minutes from now."}}, ["text"])},
     {"name": "list_reminders", "description": "The alarms and reminders that are set.", "input_schema": _schema({})},
     {"name": "cancel_reminder", "description": "Remove an alarm or reminder.", "input_schema": _schema({"id": _INT}, ["id"])},
+    {"name": "look_in_partition",
+     "description": "See what is in a partition, how full it is and whether it can be shrunk. Changes nothing.",
+     "input_schema": _schema({"disk": {**_STR, "description": "Such as nvme0n1."}, "partition": {**_INT, "description": "Its number."}},
+                             ["disk", "partition"])},
     {"name": "install_form", "description": "Open the step-by-step install form.", "input_schema": _schema({})},
     {"name": "install_os",
      "description": "Check an install request, show the final plan and install if the user agrees. Returns an error "
                     "explaining what to fix if the request can't work.",
      "input_schema": _schema({
          "disk": {**_STR, "description": "Name from get_system_info, such as nvme0n1."},
-         "mode": {"type": "string", "enum": ["free_space", "whole_disk"],
-                  "description": "free_space keeps other systems. whole_disk erases everything."},
+         "mode": {"type": "string", "enum": list(installer.MODES),
+                  "description": "free_space uses only unallocated space. shrink takes unused space from one Windows partition. "
+                                 "replace deletes one partition. whole_disk erases everything on the disk."},
+         "partition": {**_INT, "description": "Only for shrink and replace: the number of that partition."},
+         "take_gb": {**_INT, "description": "Only for shrink: how much to take. Leave out to let the installer decide."},
          "username": _STR, "hostname": _STR,
          "timezone": {**_STR, "description": "Such as Asia/Colombo."},
          "locale": {**_STR, "description": "Such as en_US.UTF-8."},
@@ -309,15 +321,31 @@ class Agent:
         self.said.append(label)
         return {"typed": label} if index is None else {"choice": label}
 
+    def _look(self, disk, partition):
+        self.ui.status(f"Looking inside partition {partition.number}. This can take a minute")
+        return realdisk.look(disk, partition) if self.system else installer.fake_look(disk, partition)
+
+    def _tool_look_in_partition(self, disk, partition):
+        self._scan()
+        disk = installer.find_disk(disk, self.disks)
+        found = disk.partition(partition)
+        inside = self._look(disk, found)
+        return {"partition": found.number, "what": found.note, "size_gb": found.size_gb,
+                "used_gb": inside.used_gb if inside.looked else "unknown",
+                "can_give_gb": max(0, int(found.size_gb) - inside.smallest_gb) if not inside.why_not else 0,
+                **({"cannot_shrink_because": inside.why_not} if inside.why_not else {}),
+                "top_folders_and_files": inside.items[:40] if inside.looked else "unknown", "holds_windows": inside.has_windows,
+                **({} if self.system else {"note": "made up for this prototype"})}
+
     def _tool_install_form(self):
         self._scan()
         if not self.disks:
             raise installer.PlanError("I can't find a disk to install on." if not self.system or self.system.live else INSTALLED)
-        return self._install(installer.form(self.ui, self.disks, self.config.get("keyboard", "us"), self._release()))
+        return self._install(installer.form(self.ui, self.disks, self.config.get("keyboard", "us"), self._release(), self._look))
 
     def _tool_install_os(self, **data):
         self._scan()
-        plan = installer.make_plan(installer.make_request(data), self.disks, self._release())
+        plan = installer.make_plan(installer.make_request(data), self.disks, self._release(), self._look)
         if not re.search(rf"(?<![\w-]){re.escape(data['username'])}(?![\w-])", "\n".join(self.said)):
             plan.request.username = self._ask_username(data)
         return self._install(plan)
